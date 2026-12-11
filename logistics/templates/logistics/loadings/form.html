@@ -81,7 +81,7 @@
                                     <label for="{{ form.flow_type.id_for_label }}" class="form-label">Business Flow *</label>
                                     {{ form.flow_type }}
                                     {% if form.flow_type.errors %}<div class="text-danger">{{ form.flow_type.errors }}</div>{% endif %}
-                                    <p class="field-hint">Choose LCL (rate per CBM) or FCL (rate per container).</p>
+                                <p class="field-hint">Choose LCL (rate per CBM for light cargo or per metric tonne for heavy cargo) or FCL (rate per container).</p>
                                 </div>
                                 <div class="col-md-6" id="field-origin">
                                     <label for="{{ form.cargo_type.id_for_label }}" class="form-label">Cargo Type *</label>
@@ -114,10 +114,13 @@
                                     {% if form.currency.errors %}<div class="text-danger">{{ form.currency.errors }}</div>{% endif %}
                                 </div>
                                 <div class="col-md-6" id="field-weight">
-                                    <label for="{{ form.weight.id_for_label }}" class="form-label" id="weight-label">CBM</label>
+                                    <label for="{{ form.weight.id_for_label }}" class="form-label" id="weight-label">LCL measurement</label>
                                     {{ form.weight }}
                                     {% if form.weight.errors %}<div class="text-danger">{{ form.weight.errors }}</div>{% endif %}
                                     <p class="field-hint" id="weight-hint">Required for LCL shipments.</p>
+                                    <label for="{{ form.lcl_unit.id_for_label }}" class="form-label">Measurement unit</label>
+                                    {{ form.lcl_unit }}
+                                    {% if form.lcl_unit.errors %}<div class="text-danger">{{ form.lcl_unit.errors }}</div>{% endif %}
                                 </div>
                             </div>
                         </div>
@@ -384,7 +387,7 @@
                 setFieldEnabled(weightInput, false);
             } else if (flow.value === 'lcl') {
                 if (weightField) weightField.style.display = '';
-                if (weightLabel) weightLabel.textContent = 'CBM';
+                if (weightLabel) weightLabel.textContent = 'LCL measurement';
                 if (weightHint) weightHint.textContent = 'Required for LCL shipments.';
                 setFieldEnabled(weightInput, true);
             } else {

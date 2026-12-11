@@ -78,7 +78,7 @@
                         <div class="row">
                             <div class="col-md-6">
                                 <div class="mb-3" id="rate-per-cbm-group">
-                                    <label for="{{ form.rate_per_cbm.id_for_label }}" class="form-label">Rate per CBM</label>
+                                    <label for="{{ form.rate_per_cbm.id_for_label }}" class="form-label">LCL rate per CBM / metric tonne</label>
                                     {{ form.rate_per_cbm }}
                                     {% if form.rate_per_cbm.errors %}<div class="text-danger">{{ form.rate_per_cbm.errors }}</div>{% endif %}
                                     <small class="text-muted">Use this for LCL cargo.</small>
@@ -94,6 +94,8 @@
                             </div>
                         </div>
 
+                        {% include 'logistics/components/lcl_lines.html' %}
+
                         <div class="mb-3" id="document-handling-group">
                             <label for="{{ form.document_handling_fee.id_for_label }}" class="form-label">Document &amp; Handling Fees</label>
                             {{ form.document_handling_fee }}
@@ -105,7 +107,7 @@
                             <label for="{{ form.pvoc_fee.id_for_label }}" class="form-label">PVOC</label>
                             {{ form.pvoc_fee }}
                             {% if form.pvoc_fee.errors %}<div class="text-danger">{{ form.pvoc_fee.errors }}</div>{% endif %}
-                            <small class="text-muted">LCL: PVOC is per CBM. FCL: PVOC is per container.</small>
+                            <small class="text-muted">LCL: PVOC is per CBM for light cargo or per metric tonne for heavy cargo. FCL: per container.</small>
                         </div>
 
                         <div class="mb-3">
@@ -242,9 +244,12 @@
             if (airCargoDetails) airCargoDetails.style.display = 'none';
             setGroupEnabled(documentHandlingGroup, documentHandlingInput, true);
             setGroupEnabled(pvocFeeGroup, pvocFeeInput, true);
+            if (documentHandlingInput) documentHandlingInput.required = false;
+            if (pvocFeeInput) pvocFeeInput.required = false;
 
             if (flow === 'lcl') {
                 setGroupEnabled(cbmGroup, cbmInput, true);
+                if (cbmInput) cbmInput.required = !Array.from(document.querySelectorAll('.lcl-row:not(.d-none) input[name$="-description"]')).some(input => input.value.trim());
                 setGroupEnabled(containerGroup, containerInput, false);
                 if (amountPreview && !{{ payment|yesno:"true,false" }}) amountPreview.value = 'Will calculate after saving';
             } else if (flow === 'fcl') {
@@ -279,6 +284,7 @@
             if (input) input.addEventListener('input', updateRateFields);
         });
         updateRateFields();
+        document.addEventListener('DOMContentLoaded', updateRateFields);
     })();
 </script>
 {% endblock %}

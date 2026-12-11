@@ -21,6 +21,49 @@ from .models import Client, CustomUser, Loading, Payment, PaymentTransaction, Qu
 from .payment_stamp import PaymentVerificationStamp, draw_payment_verification_stamp
 
 
+class LCLFreightBasisTests(TestCase):
+    def test_kg_is_billed_as_metric_tonnes_and_cbm_remains_unchanged(self):
+        loading = Loading(flow_type="lcl", weight=Decimal("4800"), lcl_unit="kg")
+        quote = Quote(flow_type="lcl", cbm=Decimal("4800"), lcl_unit="kg", rate_per_cbm=Decimal("240"))
+        self.assertEqual(loading.lcl_billable_quantity, Decimal("4.8"))
+        self.assertEqual(loading.lcl_invoice_unit, "TON")
+        self.assertEqual(quote.lcl_billable_quantity * quote.rate_per_cbm, Decimal("1152"))
+        loading.lcl_unit = "cbm"
+        loading.weight = Decimal("1")
+        self.assertEqual(loading.lcl_billable_quantity, Decimal("1"))
+        self.assertEqual(loading.lcl_invoice_unit, "CBM")
+
+    @override_settings(STATICFILES_STORAGE="django.contrib.staticfiles.storage.StaticFilesStorage")
+    def test_mixed_lcl_quote_and_invoice_total_and_pdf(self):
+        user = CustomUser.objects.create_superuser(username="mixed-admin", password="test-password")
+        self.client.force_login(user)
+        customer = Client.objects.create(name="Mixed Freight Client", contact_person="Test", phone="0700000000", address="Kampala", created_by=user)
+        lines = [
+            {"description": "Light cartons", "quantity": "1.00", "unit": "cbm", "rate": "230.00", "pvoc_rate": "0"},
+            {"description": "Heavy equipment", "quantity": "4800.00", "unit": "kg", "rate": "240.00", "pvoc_rate": "0"},
+        ]
+        loading = Loading.objects.create(client=customer, cargo_type="freight_cargo", flow_type="lcl", loading_date=timezone.now(), container_number="MIXED-TEST-001", origin="Nansha", destination="Kampala", weight=None, created_by=user)
+        payment = Payment.objects.create(loading=loading, lcl_lines=lines, document_handling_fee=Decimal("30"), amount_charged=0, balance=0, created_by=user)
+        quote = Quote.objects.create(client=customer, cargo_type="freight_cargo", flow_type="lcl", lcl_lines=lines, document_handling_fee=Decimal("30"), origin="Nansha", destination="Kampala", created_by=user)
+        self.assertEqual(payment.amount_charged, Decimal("1412.00"))
+        self.assertEqual(quote.amount_quoted, Decimal("1412.00"))
+        self.assertEqual([row["unit"] for row in payment.lcl_charge_rows], ["CBM", "TON"])
+        self.assertEqual(self.client.get(reverse("payment_invoice", args=[payment.pk])).status_code, 200)
+        self.assertEqual(self.client.get(reverse("quote_pdf", args=[quote.pk])).status_code, 200)
+        quote.status = "accepted"
+        quote.save()
+        response = self.client.post(reverse("quote_convert_to_invoice", args=[quote.pk]), {
+            "currency": "USD", "port_of_loading": "Nansha", "port_of_discharge": "Kampala",
+            "container_number": "MIXED-CONVERT-001", "document_handling_fee": "30.00",
+        })
+        self.assertEqual(response.status_code, 302)
+        quote.refresh_from_db()
+        converted = Payment.objects.get(loading=quote.loading)
+        self.assertEqual(converted.lcl_lines, lines)
+        self.assertEqual(converted.amount_charged, Decimal("1412.00"))
+
+
+
 class MixedFCLDocumentTests(TestCase):
     def setUp(self):
         self.user = CustomUser.objects.create_superuser(

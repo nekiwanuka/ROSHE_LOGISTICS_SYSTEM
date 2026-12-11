@@ -45,6 +45,7 @@ from .forms import (
     PaymentForm,
     PaymentTransactionForm,
     InvoiceContainerFormSet,
+    LCLLineFormSet,
     LoadingContainerFormSet,
     QuoteContainerFormSet,
     QuoteInvoiceConversionForm,
@@ -78,6 +79,30 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_PAGE_SIZE = 20
+
+
+def _lcl_lines_from_formset(formset):
+    return [
+        {
+            "description": row["description"],
+            "quantity": str(row["quantity"]),
+            "unit": row["unit"],
+            "rate": str(row["rate"]),
+            "pvoc_rate": str(row.get("pvoc_rate") or 0),
+        }
+        for row in formset.cleaned_data
+        if row and not row.get("DELETE") and row.get("description")
+    ]
+
+
+def _lcl_report_summary(document):
+    if document.lcl_lines:
+        return "; ".join(
+            f'{"LFC" if row["unit"] == "CBM" else "HFC"} {row["description"]}: {row["quantity"]:.2f} {row["unit"]} @ {row["rate"]:.2f}'
+            for row in document.lcl_charge_rows
+        )
+    rate = document.rate_per_cbm
+    return f"{rate:.2f} / {document.lcl_invoice_unit if isinstance(document, Quote) else document.loading.lcl_invoice_unit}" if rate is not None else ""
 
 
 def not_found(request, exception=None):
@@ -1678,8 +1703,14 @@ def payment_create(request, loading_id=None):
         return redirect("payment_list")
     if request.method == "POST":
         form = PaymentForm(request.POST)
-        if form.is_valid():
+        lcl_formset = LCLLineFormSet(request.POST, prefix="lcl")
+        lcl_submitted = "lcl-TOTAL_FORMS" in request.POST
+        lcl_valid = not lcl_submitted or lcl_formset.is_valid()
+        form.has_lcl_lines = lcl_submitted and lcl_valid and bool(_lcl_lines_from_formset(lcl_formset))
+        if form.is_valid() and lcl_valid:
             payment = form.save(commit=False)
+            if lcl_submitted and payment.loading.flow_type == "lcl" and payment.loading.cargo_type != "air_cargo":
+                payment.lcl_lines = _lcl_lines_from_formset(lcl_formset)
             payment.created_by = request.user
             payment.save()
             messages.success(request, "Invoice created successfully")
@@ -1687,12 +1718,13 @@ def payment_create(request, loading_id=None):
             return redirect("payment_detail", pk=payment.id)
     else:
         form = PaymentForm()
+        lcl_formset = LCLLineFormSet(prefix="lcl")
         if loading_id:
             form.fields["loading"].initial = loading_id
     return render(
         request,
         "logistics/payments/form.html",
-        {"form": form, "title": "Create Invoice", "payment": None},
+        {"form": form, "lcl_formset": lcl_formset, "title": "Create Invoice", "payment": None},
     )
 
 
@@ -1706,17 +1738,25 @@ def payment_update(request, pk):
     )
     if request.method == "POST":
         form = PaymentForm(request.POST, instance=payment)
-        if form.is_valid():
-            form.save()
+        lcl_formset = LCLLineFormSet(request.POST, prefix="lcl")
+        lcl_submitted = "lcl-TOTAL_FORMS" in request.POST
+        lcl_valid = not lcl_submitted or lcl_formset.is_valid()
+        form.has_lcl_lines = (lcl_submitted and lcl_valid and bool(_lcl_lines_from_formset(lcl_formset))) or (not lcl_submitted and bool(payment.lcl_lines))
+        if form.is_valid() and lcl_valid:
+            updated_payment = form.save(commit=False)
+            if lcl_submitted and updated_payment.loading.flow_type == "lcl" and updated_payment.loading.cargo_type != "air_cargo":
+                updated_payment.lcl_lines = _lcl_lines_from_formset(lcl_formset)
+            updated_payment.save()
             messages.success(request, "Invoice updated successfully")
             log_audit("payment", "update", payment.id, str(payment), request.user)
             return redirect("payment_detail", pk=payment.id)
     else:
         form = PaymentForm(instance=payment)
+        lcl_formset = LCLLineFormSet(initial=payment.lcl_lines, prefix="lcl")
     return render(
         request,
         "logistics/payments/form.html",
-        {"form": form, "title": "Update Invoice", "payment": payment},
+        {"form": form, "lcl_formset": lcl_formset, "title": "Update Invoice", "payment": payment},
     )
 
 
@@ -2122,6 +2162,15 @@ def payment_invoice(request, pk):
         ),
         pk=pk,
     )
+
+    # Route legacy/current documents to frozen renderers; new documents use current code.
+    if payment.document_version != "freight_v2":
+        if payment.document_version == "legacy":
+            from . import legacy_pdf_renderers as _renderer
+        else:
+            from . import pre_freight_pdf_renderers as _renderer
+        return _renderer.payment_invoice(request, pk)
+
     preview_param = (request.GET.get("preview") or "").strip().lower()
     preview = preview_param in {"1", "true", "yes", "y"}
     buffer = BytesIO()
@@ -2262,11 +2311,18 @@ def payment_invoice(request, pk):
         f"<b>Currency:</b> {currency}",
         f"<b>Amount Due ({currency}):</b> {amount_due:,.2f}",
     ]
-    if is_air_cargo or loading.flow_type == "lcl":
+    has_packages = (
+        loading.ctns is not None
+        if is_air_cargo
+        else bool((loading.no_of_packages or "").strip())
+    )
+    if (is_air_cargo or loading.flow_type == "lcl") and has_packages:
         invoice_meta_lines.insert(
             4,
             f"<b>No. Of Packages:</b> {escape(_packages_display(loading))}",
         )
+    if not is_air_cargo and loading.flow_type == "lcl":
+        invoice_meta_lines.insert(4, f"<b>Container No.:</b> {escape(loading.container_number or '—')}")
     invoice_meta = Paragraph("<br/>".join(invoice_meta_lines), normal)
 
     flow = getattr(loading, "flow_type", None)
@@ -2285,8 +2341,8 @@ def payment_invoice(request, pk):
                 _display(loading.destination),
             ],
             [
-                "No. Of Packages",
-                _packages_display(loading),
+                "No. Of Packages" if has_packages else "",
+                _packages_display(loading) if has_packages else "",
                 "Gross Weight",
                 (
                     f"{loading.gross_weight:.2f} KGS"
@@ -2315,9 +2371,9 @@ def payment_invoice(request, pk):
             [
                 "Cargo Type",
                 _display(loading.commodity),
-                "No. Of Packages" if flow == "lcl" else "Total Containers",
+                ("No. Of Packages" if has_packages else "") if flow == "lcl" else "Total Containers",
                 (
-                    _display(loading.no_of_packages)
+                    (loading.no_of_packages if has_packages else "")
                     if flow == "lcl"
                     else loading.fcl_container_count or 1
                 ),
@@ -2459,12 +2515,12 @@ def payment_invoice(request, pk):
             else None
         )
     elif flow == "lcl":
-        qty_label = f"{loading.weight:.2f}" if loading.weight is not None else "—"
+        qty_label = f"{loading.lcl_billable_quantity:.2f}" if loading.weight is not None else "—"
         rate_label = (
             f"{payment.rate_per_cbm:,.2f}" if payment.rate_per_cbm is not None else "—"
         )
         freight_amount = (
-            (loading.weight * payment.rate_per_cbm)
+            (loading.lcl_billable_quantity * payment.rate_per_cbm)
             if (loading.weight is not None and payment.rate_per_cbm is not None)
             else None
         )
@@ -2489,8 +2545,8 @@ def payment_invoice(request, pk):
         freight_item_cell = table_markup("<b>Air Cargo Freight Charges</b>")
         unit_label = loading.air_rate_unit_label
     else:
-        freight_item_cell = table_cell("Ocean Freight Charges")
-        unit_label = "Container" if flow == "fcl" else "CBM"
+        freight_item_cell = table_cell("Ocean Freight Charges" if flow == "fcl" else loading.lcl_freight_label)
+        unit_label = "Container" if flow == "fcl" else loading.lcl_invoice_unit
 
     is_fcl_invoice = flow == "fcl" and not is_air_cargo
     if is_fcl_invoice:
@@ -2555,15 +2611,21 @@ def payment_invoice(request, pk):
                 item_number += 1
     else:
         items = [["Description", "Qty", "Unit", "Rate", "Amount"]]
-        items.append(
-            [
-                freight_item_cell,
-                table_cell(qty_label, table_number),
-                table_cell(unit_label),
-                table_cell(rate_label, table_number),
+        if flow == "lcl" and payment.lcl_lines:
+            for row in payment.lcl_charge_rows:
+                items.append([
+                    table_cell(f'{row["label"]}: {row["description"]}'),
+                    table_cell(f'{row["quantity"]:,.2f}', table_number),
+                    table_cell(row["unit"]),
+                    table_cell(f'{row["rate"]:,.2f}', table_number),
+                    table_cell(f'{row["freight"]:,.2f}', table_number),
+                ])
+        else:
+            items.append([
+                freight_item_cell, table_cell(qty_label, table_number),
+                table_cell(unit_label), table_cell(rate_label, table_number),
                 table_cell(freight_amount_label, table_number),
-            ]
-        )
+            ])
     if fee and fee > 0 and not is_fcl_invoice:
         items.append(
             [
@@ -2711,6 +2773,7 @@ def payment_invoice(request, pk):
                 "&bull; Services will be delivered according to the agreed project terms.",
                 "&bull; Additional work outside the agreed scope will be quoted separately.",
                 "&bull; Retain this invoice as proof of transaction.",
+                "&bull; Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg)." if flow == "lcl" and (loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)) else "",
             ]
         ),
         small,
@@ -2880,6 +2943,15 @@ def payment_receipt(request, transaction_id):
         ).prefetch_related("payment__loading__container_lines"),
         pk=transaction_id,
     )
+
+    # Route legacy/current documents to frozen renderers; new documents use current code.
+    if transaction.document_version != "freight_v2":
+        if transaction.document_version == "legacy":
+            from . import legacy_pdf_renderers as _renderer
+        else:
+            from . import pre_freight_pdf_renderers as _renderer
+        return _renderer.payment_receipt(request, transaction_id)
+
     preview_param = (request.GET.get("preview") or "").strip().lower()
     preview = preview_param in {"1", "true", "yes", "y"}
     payment = transaction.payment
@@ -3081,9 +3153,11 @@ def payment_receipt(request, transaction_id):
                     payment.rate_per_container + (payment.pvoc_fee or Decimal("0")),
                 )
             )
+    elif flow == "lcl" and payment.lcl_lines:
+        invoice_charge_rows.extend((f'{row["label"]}: {row["description"]}', row["freight"]) for row in payment.lcl_charge_rows)
     elif loading.weight is not None and payment.rate_per_cbm is not None:
         invoice_charge_rows.append(
-            ("Ocean Freight Charges", loading.weight * payment.rate_per_cbm)
+            (loading.lcl_freight_label, loading.lcl_billable_quantity * payment.rate_per_cbm)
         )
 
     if fee > 0:
@@ -3372,6 +3446,8 @@ def quote_create(request):
         container_formset = QuoteContainerFormSet(
             request.POST, instance=form.instance, prefix="containers"
         )
+        lcl_formset = LCLLineFormSet(request.POST, prefix="lcl")
+        lcl_submitted = "lcl-TOTAL_FORMS" in request.POST
         form_valid = form.is_valid()
         is_fcl = (
             form_valid
@@ -3379,8 +3455,11 @@ def quote_create(request):
             and form.cleaned_data.get("flow_type") == "fcl"
         )
         containers_valid = not is_fcl or container_formset.is_valid()
-        if form_valid and containers_valid:
+        is_lcl = form_valid and form.cleaned_data.get("cargo_type") == "freight_cargo" and form.cleaned_data.get("flow_type") == "lcl"
+        lcl_valid = not is_lcl or not lcl_submitted or lcl_formset.is_valid()
+        if form_valid and containers_valid and lcl_valid:
             quote = form.save(commit=False)
+            quote.lcl_lines = _lcl_lines_from_formset(lcl_formset) if is_lcl and lcl_submitted else []
             quote.created_by = request.user
             with transaction.atomic():
                 quote.save()
@@ -3398,12 +3477,14 @@ def quote_create(request):
         container_formset = QuoteContainerFormSet(
             instance=form.instance, prefix="containers"
         )
+        lcl_formset = LCLLineFormSet(prefix="lcl")
     return render(
         request,
         "logistics/quotations/form.html",
         {
             "form": form,
             "container_formset": container_formset,
+            "lcl_formset": lcl_formset,
             "title": "Create Quotation",
             "quote": None,
         },
@@ -3436,11 +3517,14 @@ def quote_detail(request, quote_id):
         if qty is not None and rate is not None:
             freight_amount = qty * rate
     elif flow == "lcl":
-        qty = quote.cbm
-        rate = quote.rate_per_cbm
-        unit_label = "CBM"
-        if qty is not None and rate is not None:
-            freight_amount = qty * rate
+        if quote.lcl_lines:
+            freight_amount = sum((row["freight"] for row in quote.lcl_charge_rows), Decimal("0"))
+        else:
+            qty = quote.lcl_billable_quantity
+            rate = quote.rate_per_cbm
+            unit_label = quote.lcl_invoice_unit
+            if qty is not None and rate is not None:
+                freight_amount = qty * rate
     else:
         container_lines = list(quote.container_lines.all())
         qty = sum(line.quantity for line in container_lines) or Decimal("1")
@@ -3466,6 +3550,7 @@ def quote_detail(request, quote_id):
             "container_lines": (
                 list(quote.container_lines.all()) if flow == "fcl" else []
             ),
+            "lcl_lines": quote.lcl_charge_rows if flow == "lcl" else [],
         },
     }
     return render(request, "logistics/quotations/detail.html", context)
@@ -3477,6 +3562,15 @@ def quote_pdf(request, quote_id):
         Quote.objects.select_related("client").prefetch_related("container_lines"),
         pk=quote_id,
     )
+
+    # Route legacy/current documents to frozen renderers; new documents use current code.
+    if quote.document_version != "freight_v2":
+        if quote.document_version == "legacy":
+            from . import legacy_pdf_renderers as _renderer
+        else:
+            from . import pre_freight_pdf_renderers as _renderer
+        return _renderer.quote_pdf(request, quote_id)
+
     client = quote.client
     client_id = getattr(client, "client_id", None) or "NOCLIENT"
     preview = request.GET.get("preview") == "1"
@@ -3736,18 +3830,18 @@ def quote_pdf(request, quote_id):
         )
         unit_label = quote.air_rate_unit_label
     elif quote.flow_type == "lcl":
-        qty_label = _fmt_number(quote.cbm, decimals=2) if quote.cbm is not None else "—"
+        qty_label = _fmt_number(quote.lcl_billable_quantity, decimals=2) if quote.cbm is not None else "—"
         rate_label = (
             _fmt_number(quote.rate_per_cbm, decimals=2)
             if quote.rate_per_cbm is not None
             else "—"
         )
         freight_amount = (
-            (quote.cbm * quote.rate_per_cbm)
+            (quote.lcl_billable_quantity * quote.rate_per_cbm)
             if (quote.cbm is not None and quote.rate_per_cbm is not None)
             else None
         )
-        unit_label = "CBM"
+        unit_label = quote.lcl_invoice_unit
     else:
         container_lines = list(quote.container_lines.all())
         qty_label = str(sum(line.quantity for line in container_lines) or 1)
@@ -3765,7 +3859,7 @@ def quote_pdf(request, quote_id):
         _fmt_number(freight_amount, decimals=2) if freight_amount is not None else "—"
     )
     route = f"{quote.origin or '—'} to {quote.destination or '—'}"
-    charge_label = "AIR CARGO" if is_air_cargo else "FREIGHT CHARGE"
+    charge_label = "AIR CARGO" if is_air_cargo else (quote.lcl_freight_label if quote.flow_type == "lcl" else "FREIGHT CHARGE")
     description_lines = [f"<b>{charge_label}</b>"]
     if quote.item_description and not is_air_cargo:
         description_lines.append(
@@ -3815,9 +3909,18 @@ def quote_pdf(request, quote_id):
                 item_number += 1
     else:
         items = [["NO.", "DESCRIPTION", "QTY", "UNIT", "RATE", "AMOUNT"]]
-        charge_rows = [
-            [freight_item, qty_label, unit_label, rate_label, freight_amount_label]
-        ]
+        if quote.flow_type == "lcl" and quote.lcl_lines:
+            charge_rows = [
+                [Paragraph(f'<b>{escape(row["label"])}</b><br/>{escape(row["description"])}', normal),
+                 _fmt_number(row["quantity"], decimals=2), row["unit"],
+                 _fmt_number(row["rate"], decimals=2), _fmt_number(row["freight"], decimals=2)]
+                for row in quote.lcl_charge_rows
+            ]
+            pvoc = sum((row["pvoc"] for row in quote.lcl_charge_rows), Decimal("0"))
+            if pvoc:
+                charge_rows.append(["PVOC", "", "", "", _fmt_number(pvoc, decimals=2)])
+        else:
+            charge_rows = [[freight_item, qty_label, unit_label, rate_label, freight_amount_label]]
         if fee and fee > 0:
             fee_label = "HANDLING FEES" if is_air_cargo else "DOCUMENTS FEE"
             charge_rows.append([fee_label, "", "", "", _fmt_number(fee, decimals=2)])
@@ -3936,6 +4039,7 @@ def quote_pdf(request, quote_id):
         Paragraph("<b>Notes / Terms</b>", heading),
         Paragraph("1. Quotation valid for 7 days from date of issue.", small),
         Paragraph("2. Prices may change due to carrier / customs adjustments.", small),
+        Paragraph("Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).", small) if quote.flow_type == "lcl" and (quote.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in quote.lcl_charge_rows)) else Spacer(1, 0),
         Paragraph("3. Thank you for choosing ROSHE LOGISTICS.", small),
     ]
 
@@ -3978,6 +4082,8 @@ def quote_update(request, quote_id):
         container_formset = QuoteContainerFormSet(
             request.POST, instance=quote, prefix="containers"
         )
+        lcl_formset = LCLLineFormSet(request.POST, prefix="lcl")
+        lcl_submitted = "lcl-TOTAL_FORMS" in request.POST
         form_valid = form.is_valid()
         is_fcl = (
             form_valid
@@ -3985,9 +4091,14 @@ def quote_update(request, quote_id):
             and form.cleaned_data.get("flow_type") == "fcl"
         )
         containers_valid = not is_fcl or container_formset.is_valid()
-        if form_valid and containers_valid:
+        is_lcl = form_valid and form.cleaned_data.get("cargo_type") == "freight_cargo" and form.cleaned_data.get("flow_type") == "lcl"
+        lcl_valid = not is_lcl or not lcl_submitted or lcl_formset.is_valid()
+        if form_valid and containers_valid and lcl_valid:
             with transaction.atomic():
-                quote = form.save()
+                quote = form.save(commit=False)
+                if lcl_submitted:
+                    quote.lcl_lines = _lcl_lines_from_formset(lcl_formset) if is_lcl else []
+                quote.save()
                 if is_fcl:
                     container_formset.save()
                     rows = _active_container_rows(container_formset)
@@ -4001,12 +4112,14 @@ def quote_update(request, quote_id):
     else:
         form = QuoteForm(instance=quote)
         container_formset = QuoteContainerFormSet(instance=quote, prefix="containers")
+        lcl_formset = LCLLineFormSet(initial=quote.lcl_lines, prefix="lcl")
     return render(
         request,
         "logistics/quotations/form.html",
         {
             "form": form,
             "container_formset": container_formset,
+            "lcl_formset": lcl_formset,
             "title": "Update Quotation",
             "quote": quote,
         },
@@ -4144,6 +4257,7 @@ def quote_convert_to_invoice(request, quote_id):
                     "item_description": quote.item_description,
                     "ctns": quote.ctns,
                     "weight": quote.cbm,
+                    "lcl_unit": quote.lcl_unit,
                     "gross_weight": (
                         quote.gross_weight if quote.cargo_type == "air_cargo" else None
                     ),
@@ -4212,6 +4326,7 @@ def quote_convert_to_invoice(request, quote_id):
                 payment = Payment.objects.create(
                     loading=loading,
                     rate_per_cbm=quote.rate_per_cbm,
+                    lcl_lines=quote.lcl_lines if quote.flow_type == "lcl" and quote.cargo_type != "air_cargo" else [],
                     rate_per_container=quote.rate_per_container,
                     document_handling_fee=quote.document_handling_fee,
                     pvoc_fee=quote.pvoc_fee,
@@ -4774,7 +4889,7 @@ def export_shipments_csv(request):
             "Handling Fees",
             "Air Cargo Total",
             "Airline",
-            "CBM",
+            "LCL Measurement",
             "Container Number",
             "Container Size",
             "Destination",
@@ -4821,7 +4936,7 @@ def export_shipments_csv(request):
                 ),
                 loading.airline or "",
                 (
-                    _fmt_number(loading.weight, decimals=2)
+                    f'{_fmt_number(loading.weight, decimals=2)} {loading.get_lcl_unit_display()}'
                     if loading.cargo_type != "air_cargo" and loading.weight is not None
                     else ""
                 ),
@@ -4854,7 +4969,7 @@ def export_shipments_pdf(request):
         "Handling Fees",
         "Air Cargo Total",
         "Airline",
-        "CBM",
+        "LCL Measurement",
         "Container Number",
         "Container Size",
         "Destination",
@@ -4885,7 +5000,7 @@ def export_shipments_pdf(request):
             _fmt_money(loading.air_cargo_total, loading.currency),
             loading.airline or "",
             (
-                _fmt_number(loading.weight, decimals=2)
+                f'{_fmt_number(loading.weight, decimals=2)} {loading.get_lcl_unit_display()}'
                 if loading.cargo_type != "air_cargo" and loading.weight is not None
                 else ""
             ),
@@ -4922,7 +5037,7 @@ def export_payments_csv(request):
             "Container Number",
             "Flow Type",
             "Client",
-            "Rate per CBM",
+            "LCL Freight Items / Rate",
             "Rate per Container",
             "Amount Charged",
             "Amount Paid",
@@ -4938,11 +5053,7 @@ def export_payments_csv(request):
                 payment.loading.container_number,
                 payment.loading.get_flow_type_display(),
                 payment.loading.client.name,
-                (
-                    _fmt_number(payment.rate_per_cbm, decimals=2)
-                    if payment.rate_per_cbm is not None
-                    else ""
-                ),
+                _lcl_report_summary(payment),
                 (
                     _fmt_number(payment.rate_per_container, decimals=2)
                     if payment.rate_per_container is not None
@@ -4969,7 +5080,7 @@ def export_payments_pdf(request):
         "Container Number",
         "Flow Type",
         "Client",
-        "Rate per CBM",
+        "LCL Freight Items / Rate",
         "Rate per Container",
         "Amount Charged",
         "Amount Paid",
@@ -4983,7 +5094,7 @@ def export_payments_pdf(request):
             payment.loading.container_number,
             payment.loading.get_flow_type_display(),
             payment.loading.client.name,
-            _fmt_money(payment.rate_per_cbm, payment.loading.currency),
+            _lcl_report_summary(payment),
             _fmt_money(payment.rate_per_container, payment.loading.currency),
             _fmt_money(payment.amount_charged, payment.loading.currency),
             _fmt_money(payment.amount_paid, payment.loading.currency),
@@ -5249,8 +5360,8 @@ def export_quotes_csv(request):
             "Container Number",
             "Container Size",
             "Loading Date",
-            "CBM",
-            "Rate per CBM",
+            "LCL Measurement",
+            "LCL Freight Items / Rate",
             "Rate per Container",
             "Doc & Handling Fee",
             "Amount Quoted",
@@ -5270,12 +5381,8 @@ def export_quotes_csv(request):
                 quote.container_number or "",
                 quote.get_container_size_display() if quote.container_size else "",
                 _fmt_dt(quote.loading_date),
-                _fmt_number(quote.cbm, decimals=2) if quote.cbm is not None else "",
-                (
-                    _fmt_number(quote.rate_per_cbm, decimals=2)
-                    if quote.rate_per_cbm is not None
-                    else ""
-                ),
+                f'{_fmt_number(quote.cbm, decimals=2)} {quote.get_lcl_unit_display()}' if quote.cbm is not None else "",
+                _lcl_report_summary(quote),
                 (
                     _fmt_number(quote.rate_per_container, decimals=2)
                     if quote.rate_per_container is not None
@@ -5306,8 +5413,8 @@ def export_quotes_pdf(request):
         "Container Number",
         "Container Size",
         "Loading Date",
-        "CBM",
-        "Rate per CBM",
+        "LCL Measurement",
+        "LCL Freight Items / Rate",
         "Rate per Container",
         "Doc & Handling Fee",
         "Amount Quoted",
@@ -5324,12 +5431,8 @@ def export_quotes_pdf(request):
             quote.container_number or "",
             quote.get_container_size_display() if quote.container_size else "",
             _fmt_dt(quote.loading_date),
-            _fmt_number(quote.cbm, decimals=2) if quote.cbm is not None else "",
-            (
-                _fmt_money(quote.rate_per_cbm, quote.currency)
-                if quote.rate_per_cbm is not None
-                else ""
-            ),
+            f'{_fmt_number(quote.cbm, decimals=2)} {quote.get_lcl_unit_display()}' if quote.cbm is not None else "",
+            _lcl_report_summary(quote),
             (
                 _fmt_money(quote.rate_per_container, quote.currency)
                 if quote.rate_per_container is not None

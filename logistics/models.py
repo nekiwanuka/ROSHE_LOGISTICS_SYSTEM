@@ -213,6 +213,8 @@ class Loading(models.Model):
         ("kg", "KGS"),
     )
 
+    LCL_UNIT_CHOICES = (("cbm", "CBM - Light Freight Cargo (LFC)"), ("kg", "KGS - Heavy Freight Cargo (HFC)"), ("ton", "Metric tonnes - Heavy Freight Cargo (HFC)"))
+
     flow_type = models.CharField(max_length=10, choices=FLOW_CHOICES, default="fcl")
     cargo_type = models.CharField(
         max_length=20, choices=CARGO_TYPE_CHOICES, default="freight_cargo"
@@ -224,8 +226,23 @@ class Loading(models.Model):
     item_number = models.CharField(max_length=100, blank=True)
     item_description = models.TextField(blank=True, null=True)
     ctns = models.PositiveIntegerField(null=True, blank=True, verbose_name="CTNs")
-    # Freight LCL uses this as CBM.
+    # LCL measurement; kg is converted to metric tonnes for billing.
     weight = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    lcl_unit = models.CharField(max_length=3, choices=LCL_UNIT_CHOICES, default="cbm", blank=True)
+
+    @property
+    def lcl_billable_quantity(self):
+        if self.weight is None:
+            return None
+        return self.weight / Decimal("1000") if self.lcl_unit == "kg" else self.weight
+
+    @property
+    def lcl_invoice_unit(self):
+        return "CBM" if self.lcl_unit == "cbm" else "TON"
+
+    @property
+    def lcl_freight_label(self):
+        return "Ocean Freight - Light Freight Cargo (LFC)" if self.lcl_unit == "cbm" else "Ocean Freight - Heavy Freight Cargo (HFC)"
     gross_weight = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
@@ -435,12 +452,39 @@ class Transit(models.Model):
         super().save(*args, **kwargs)
 
 
+def _lcl_charge_rows(lines):
+    """Return priced LCL rows, converting kilogram quantities to metric tonnes."""
+    rows = []
+    for line in lines or []:
+        unit = line["unit"]
+        quantity = Decimal(str(line["quantity"]))
+        billed_quantity = quantity / Decimal("1000") if unit == "kg" else quantity
+        rate = Decimal(str(line["rate"]))
+        pvoc_rate = Decimal(str(line.get("pvoc_rate") or 0))
+        freight = billed_quantity * rate
+        pvoc = billed_quantity * pvoc_rate
+        rows.append({
+            "description": line["description"],
+            "unit": "CBM" if unit == "cbm" else "TON",
+            "source_unit": unit,
+            "quantity": billed_quantity,
+            "rate": rate,
+            "pvoc_rate": pvoc_rate,
+            "freight": freight,
+            "pvoc": pvoc,
+            "amount": freight + pvoc,
+            "label": "Ocean Freight - Light Freight Cargo (LFC)" if unit == "cbm" else "Ocean Freight - Heavy Freight Cargo (HFC)",
+        })
+    return rows
+
+
 class Payment(models.Model):
     """Payment management model"""
 
     DOCUMENT_VERSION_CHOICES = (
         ("legacy", "Legacy"),
         ("current", "Current"),
+        ("freight_v2", "LFC/HFC item billing"),
     )
 
     PAYMENT_METHOD_CHOICES = (
@@ -456,6 +500,11 @@ class Payment(models.Model):
     rate_per_cbm = models.DecimalField(
         max_digits=12, decimal_places=2, null=True, blank=True
     )
+    lcl_lines = models.JSONField(default=list, blank=True)
+
+    @property
+    def lcl_charge_rows(self):
+        return _lcl_charge_rows(self.lcl_lines)
     rate_per_container = models.DecimalField(
         max_digits=12, decimal_places=2, null=True, blank=True
     )
@@ -476,7 +525,7 @@ class Payment(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="current",
+        default="freight_v2",
         editable=False,
     )
     created_by = models.ForeignKey(
@@ -546,12 +595,14 @@ class Payment(models.Model):
                 self.amount_charged = air_total
         else:
             flow = getattr(self.loading, "flow_type", None)
-            if (
+            if flow == "lcl" and self.lcl_lines:
+                freight_amount = sum((row["freight"] for row in self.lcl_charge_rows), Decimal("0"))
+            elif (
                 flow == "lcl"
                 and self.rate_per_cbm is not None
                 and self.loading.weight is not None
             ):
-                freight_amount = self.loading.weight * self.rate_per_cbm
+                freight_amount = self.loading.lcl_billable_quantity * self.rate_per_cbm
             elif flow == "fcl":
                 freight_amount = self.loading.fcl_freight_total
                 if freight_amount is None and self.rate_per_container is not None:
@@ -568,12 +619,14 @@ class Payment(models.Model):
     def pvoc_total(self):
         if getattr(self.loading, "cargo_type", None) == "air_cargo":
             return Decimal("0")
+        if getattr(self.loading, "flow_type", None) == "lcl" and self.lcl_lines:
+            return sum((row["pvoc"] for row in self.lcl_charge_rows), Decimal("0"))
         pvoc_fee = self.pvoc_fee or Decimal("0")
         if (
             getattr(self.loading, "flow_type", None) == "lcl"
             and self.loading.weight is not None
         ):
-            return self.loading.weight * pvoc_fee
+            return self.loading.lcl_billable_quantity * pvoc_fee
         if getattr(self.loading, "flow_type", None) == "fcl":
             container_count = sum(
                 line.quantity for line in self.loading.container_lines.all()
@@ -671,6 +724,26 @@ class Quote(models.Model):
 
     # LCL only (CBM provided by client at quotation stage).
     cbm = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    lcl_lines = models.JSONField(default=list, blank=True)
+
+    @property
+    def lcl_charge_rows(self):
+        return _lcl_charge_rows(self.lcl_lines)
+    lcl_unit = models.CharField(max_length=3, choices=Loading.LCL_UNIT_CHOICES, default="cbm", blank=True)
+
+    @property
+    def lcl_billable_quantity(self):
+        if self.cbm is None:
+            return None
+        return self.cbm / Decimal("1000") if self.lcl_unit == "kg" else self.cbm
+
+    @property
+    def lcl_invoice_unit(self):
+        return "CBM" if self.lcl_unit == "cbm" else "TON"
+
+    @property
+    def lcl_freight_label(self):
+        return "Ocean Freight - Light Freight Cargo (LFC)" if self.lcl_unit == "cbm" else "Ocean Freight - Heavy Freight Cargo (HFC)"
 
     # Optional link once a cargo record has been created from the quote.
     loading = models.OneToOneField(
@@ -697,7 +770,7 @@ class Quote(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="current",
+        default="freight_v2",
         editable=False,
     )
     notes = models.TextField(blank=True)
@@ -739,12 +812,14 @@ class Quote(models.Model):
             quantity = self.air_rate_quantity
             if quantity is not None and self.rate_per_kg is not None:
                 quoted = (quantity * self.rate_per_kg) + fee
+        elif self.flow_type == "lcl" and self.lcl_lines:
+            quoted = sum((row["amount"] for row in self.lcl_charge_rows), Decimal("0")) + fee
         elif (
             self.flow_type == "lcl"
             and self.rate_per_cbm is not None
             and self.cbm is not None
         ):
-            quoted = (self.cbm * self.rate_per_cbm) + fee + (self.cbm * pvoc_fee)
+            quoted = (self.lcl_billable_quantity * self.rate_per_cbm) + fee + (self.lcl_billable_quantity * pvoc_fee)
         elif self.flow_type == "fcl":
             freight_total = self.fcl_freight_total
             if freight_total is not None:
@@ -854,7 +929,7 @@ class PaymentTransaction(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=Payment.DOCUMENT_VERSION_CHOICES,
-        default="current",
+        default="freight_v2",
         editable=False,
     )
     verification_status = models.CharField(

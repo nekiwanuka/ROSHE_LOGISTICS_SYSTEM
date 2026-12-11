@@ -108,12 +108,15 @@
                         {% if form.port_of_discharge.errors %}<div class="text-danger small">{{ form.port_of_discharge.errors }}</div>{% endif %}
                     </div>
                 </div>
+                {% if quote.flow_type == 'lcl' and quote.lcl_lines %}<div class="alert alert-info">This quotation contains {{ quote.lcl_lines|length }} LCL freight items. Their descriptions, units, quantities, and rates will be copied to the invoice.</div>{% endif %}
                 {% if quote.flow_type == 'lcl' %}<div class="row">
+                    {% if not quote.lcl_lines %}
                     <div class="col-md-4 mb-3">
-                        <label class="form-label">CBM</label>
+                        <label class="form-label">Measurement ({% if quote.lcl_unit == 'kg' %}KGS{% else %}{{ quote.lcl_invoice_unit }}{% endif %})</label>
                         {{ form.measurement }}
                         {% if form.measurement.errors %}<div class="text-danger small">{{ form.measurement.errors }}</div>{% endif %}
                     </div>
+                    {% endif %}
                     <div class="col-md-4 mb-3">
                         <label class="form-label">No. Of Packages</label>
                         {{ form.no_of_packages }}
@@ -128,8 +131,8 @@
             </div>
             <div class="card-body">
                 <div class="row">
-                    {% if quote.flow_type == 'lcl' %}<div class="col-md-4 mb-3">
-                        <label class="form-label">Rate per CBM</label>
+                    {% if quote.flow_type == 'lcl' and not quote.lcl_lines %}<div class="col-md-4 mb-3">
+                        <label class="form-label">Rate per {{ quote.lcl_invoice_unit }}</label>
                         {{ form.rate_per_cbm }}
                         {% if form.rate_per_cbm.errors %}<div class="text-danger small">{{ form.rate_per_cbm.errors }}</div>{% endif %}
                     </div>{% endif %}
@@ -138,10 +141,10 @@
                         {{ form.document_handling_fee }}
                         {% if form.document_handling_fee.errors %}<div class="text-danger small">{{ form.document_handling_fee.errors }}</div>{% endif %}
                     </div>
-                    {% if quote.flow_type == 'lcl' %}<div class="col-md-4 mb-3">
+                    {% if quote.flow_type == 'lcl' and not quote.lcl_lines %}<div class="col-md-4 mb-3">
                         <label class="form-label">PVOC Fee</label>
                         {{ form.pvoc_fee }}
-                        <div class="form-text">For LCL, enter PVOC per CBM.</div>
+                        <div class="form-text">Enter PVOC per {{ quote.lcl_invoice_unit }}.</div>
                         {% if form.pvoc_fee.errors %}<div class="text-danger small">{{ form.pvoc_fee.errors }}</div>{% endif %}
                     </div>{% endif %}
                 </div>

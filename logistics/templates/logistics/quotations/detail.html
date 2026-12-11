@@ -79,7 +79,7 @@
                         <div><strong>Rate Basis:</strong> {{ quote.get_air_rate_basis_display|default:"—" }}</div>
                     {% elif quote.flow_type == 'lcl' %}
                         <div><strong>Expected Loading Date:</strong> {{ quote.loading_date|date:"Y-m-d"|default:"—" }}</div>
-                        <div><strong>Client CBM:</strong> {{ quote.cbm|default:"—" }}</div>
+                        {% if quote.lcl_lines %}<div><strong>LCL freight:</strong> {{ quote.lcl_lines|length }} item{{ quote.lcl_lines|length|pluralize }}</div>{% else %}<div><strong>Client measurement:</strong> {{ quote.cbm|default:"—" }} {{ quote.lcl_invoice_unit }}</div>{% endif %}
                         <div><strong>No. Of Packages:</strong> {{ quote.no_of_packages|default:"—" }}</div>
                     {% else %}
                         <div><strong>Expected Loading Date:</strong> {{ quote.loading_date|date:"Y-m-d"|default:"—" }}</div>
@@ -116,6 +116,11 @@
                                     <td class="text-end">{{ line.total_amount|floatformat:2 }}</td>
                                 </tr>
                                 {% endfor %}
+                                {% elif breakdown.lcl_lines %}
+                                {% for line in breakdown.lcl_lines %}
+                                <tr><td class="text-center fw-semibold">{{ forloop.counter }}</td><td>{{ line.label }}<div class="text-muted small">{{ line.description }}</div></td><td class="text-end">{{ line.quantity|floatformat:2 }} {{ line.unit }} &middot; {{ quote.currency }} {{ line.rate|floatformat:2 }}</td><td class="text-end">{{ line.freight|floatformat:2 }}</td></tr>
+                                {% if line.pvoc %}<tr><td></td><td>PVOC — {{ line.description }}</td><td class="text-end">{{ line.quantity|floatformat:2 }} {{ line.unit }} &middot; {{ line.pvoc_rate|floatformat:2 }}</td><td class="text-end">{{ line.pvoc|floatformat:2 }}</td></tr>{% endif %}
+                                {% endfor %}
                                 {% else %}
                                 <tr>
                                     <td class="text-center fw-semibold">1</td>
@@ -145,7 +150,7 @@
                                 {% endif %}
                                 {% if breakdown.fee and breakdown.fee > 0 %}
                                 <tr>
-                                    <td class="text-center fw-semibold">2</td>
+                                    <td class="text-center fw-semibold">{% if breakdown.lcl_lines %}{{ breakdown.lcl_lines|length|add:1 }}{% else %}2{% endif %}</td>
                                     <td>{% if breakdown.cargo_type == 'air_cargo' %}HANDLING FEES{% else %}DOCUMENTS FEE{% endif %}</td>
                                     <td class="text-end">Flat charge</td>
                                     <td class="text-end">{{ breakdown.fee|floatformat:2 }}</td>

@@ -21,7 +21,7 @@
         <div>
             <div class="fw-semibold">Quotation pricing rules</div>
             <div class="small">
-                LCL (Less Container Load): quote is based on <strong>CBM</strong> → Rate per CBM × Cargo CBM.<br>
+                LCL: light cargo is charged per <strong>CBM</strong>; heavy cargo is charged per <strong>metric tonne</strong> (1,000 kg).<br>
                 FCL (Full Container Load): quote is per <strong>container</strong> → Rate per Container.
             </div>
         </div>
@@ -64,16 +64,19 @@
 
                 <div class="row">
                     <div class="col-md-4 mb-3" id="field-cbm">
-                        <label class="form-label">Client CBM (LCL only)</label>
+                        <label class="form-label">Client LCL measurement</label>
                         {{ form.cbm }}
-                        <div class="form-text">CBM is the cargo volume provided by the client for quotation.</div>
+                        <label class="form-label">Measurement unit</label>
+                        {{ form.lcl_unit }}
+                        <div class="form-text">Heavy cargo entered in KGS is converted to metric tonnes for pricing (1,000 kg = 1 TON).</div>
+                        {% if form.lcl_unit.errors %}<div class="text-danger small">{{ form.lcl_unit.errors }}</div>{% endif %}
                         {% if form.cbm.errors %}<div class="text-danger small">{{ form.cbm.errors }}</div>{% endif %}
                     </div>
                 </div>
 
                 <div class="row">
                     <div class="col-md-4 mb-3" id="field-rate-cbm">
-                        <label class="form-label">Cost per CBM (LCL)</label>
+                        <label class="form-label">Rate per CBM / metric tonne (LCL)</label>
                         {{ form.rate_per_cbm }}
                         {% if form.rate_per_cbm.errors %}<div class="text-danger small">{{ form.rate_per_cbm.errors }}</div>{% endif %}
                     </div>
@@ -86,6 +89,8 @@
                         {% if form.document_handling_fee.errors %}<div class="text-danger small">{{ form.document_handling_fee.errors }}</div>{% endif %}
                     </div>
                 </div>
+
+                {% include 'logistics/components/lcl_lines.html' %}
 
                 <div id="fcl-container-lines" class="mb-4">
                     <div class="d-flex justify-content-between align-items-center mb-2">

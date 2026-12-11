@@ -82,13 +82,13 @@
                         <dt class="col-6">Doc &amp; Handling Fees</dt>
                         <dd class="col-6 text-end">{{ payment.loading.currency|default:"USD" }} {{ payment.document_handling_fee|floatformat:2|intcomma }}</dd>
                         {% endif %}
-                        {% if payment.pvoc_fee and payment.pvoc_fee > 0 %}
+                        {% if payment.pvoc_total and payment.pvoc_total > 0 %}
                         <dt class="col-6">PVOC</dt>
                         <dd class="col-6 text-end">
                             {{ payment.loading.currency|default:"USD" }} {{ payment.pvoc_total|floatformat:2|intcomma }}
                             <div class="small text-muted">
                                 {% if payment.loading.flow_type == 'lcl' %}
-                                    Per CBM
+                                    Per CBM / metric tonne
                                 {% elif payment.loading.flow_type == 'fcl' %}
                                     Per container
                                 {% endif %}
@@ -181,7 +181,7 @@
                     </form>
                     {% endif %}
                     {% if payment.loading.flow_type == 'lcl' %}
-                    <p class="mb-1">CBM: {{ payment.loading.weight }} CBM</p>
+                    {% if payment.lcl_lines %}<p class="mb-1">LCL freight: {{ payment.lcl_lines|length }} item{{ payment.lcl_lines|length|pluralize }}</p>{% else %}<p class="mb-1">Measurement: {{ payment.loading.weight|default:'-' }} {{ payment.loading.lcl_invoice_unit }}</p>{% endif %}
                     <p class="mb-1">No. Of Packages: {{ payment.loading.no_of_packages|default:'-' }}</p>
                     {% endif %}
                     <p class="mb-1">CTNs: {{ payment.loading.ctns|default:'-' }}</p>
@@ -193,6 +193,10 @@
             </div>
         </div>
     </div>
+
+    {% if payment.lcl_lines %}
+    <div class="card shadow-sm mb-3"><div class="card-header"><strong>LCL Invoice Items</strong></div><div class="card-body table-responsive"><table class="table table-sm"><thead><tr><th>Freight class / item</th><th>Qty</th><th>Unit</th><th class="text-end">Rate</th><th class="text-end">Freight</th><th class="text-end">PVOC</th></tr></thead><tbody>{% for line in payment.lcl_charge_rows %}<tr><td>{{ line.label }}<div class="text-muted small">{{ line.description }}</div></td><td>{{ line.quantity|floatformat:2 }}</td><td>{{ line.unit }}</td><td class="text-end">{{ line.rate|floatformat:2 }}</td><td class="text-end">{{ line.freight|floatformat:2 }}</td><td class="text-end">{{ line.pvoc|floatformat:2 }}</td></tr>{% endfor %}</tbody></table></div></div>
+    {% endif %}
 
     <div class="row g-3">
         <div class="col-lg-7">

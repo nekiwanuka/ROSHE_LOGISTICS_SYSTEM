@@ -488,6 +488,7 @@ class LoadingForm(forms.ModelForm):
             "item_description",
             "ctns",
             "weight",
+            "lcl_unit",
             "gross_weight",
             "cargo_unit",
             "air_rate_basis",
@@ -523,6 +524,7 @@ class LoadingForm(forms.ModelForm):
             "ctns": "No. Of Packages",
             "no_of_packages": "No. Of Packages",
             "weight": "CBM",
+            "lcl_unit": "LCL measurement unit",
             "gross_weight": "Gross Weight (KGS)",
             "cargo_unit": "Package Type",
             "air_rate_basis": "Rate Basis",
@@ -571,7 +573,8 @@ class LoadingForm(forms.ModelForm):
                     "min": "0",
                 }
             ),
-            "weight": _decimal_text_widget(placeholder="CBM"),
+            "weight": _decimal_text_widget(placeholder="Enter LCL measurement"),
+            "lcl_unit": forms.Select(attrs={"class": "form-control"}),
             "gross_weight": _decimal_text_widget(placeholder="Gross weight in KGS"),
             "cargo_unit": forms.Select(attrs={"class": "form-control"}),
             "air_rate_basis": forms.Select(attrs={"class": "form-control"}),
@@ -702,6 +705,7 @@ class LoadingForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
+        cleaned["lcl_unit"] = cleaned.get("lcl_unit") or "cbm"
         flow_type = cleaned.get("flow_type")
         cargo_type = cleaned.get("cargo_type")
         weight = cleaned.get("weight")
@@ -782,7 +786,7 @@ class LoadingForm(forms.ModelForm):
                 )
         if flow_type == "lcl":
             if weight in (None, ""):
-                self.add_error("weight", "CBM is required for LCL shipments.")
+                self.add_error("weight", "Measurement is required for LCL shipments.")
         elif flow_type == "fcl":
             # Full container shipments do not capture CBM/tonnage.
             cleaned["weight"] = None
@@ -935,24 +939,32 @@ class PaymentForm(forms.ModelForm):
 
         flow_type = getattr(loading, "flow_type", None)
         if flow_type == "lcl":
+            if getattr(self, "has_lcl_lines", False):
+                cleaned["rate_per_cbm"] = None
+                cleaned["rate_per_container"] = None
+                cleaned["pvoc_fee"] = 0
+                self.instance.rate_per_cbm = None
+                self.instance.rate_per_container = None
+                self.instance.pvoc_fee = 0
+                return cleaned
             # Ensure we don't accidentally keep an FCL rate.
             cleaned["rate_per_container"] = None
             self.instance.rate_per_container = None
             if loading.weight is None:
                 self.add_error(
                     "loading",
-                    "Selected cargo is LCL but CBM is missing. Update the cargo record first.",
+                    "Selected cargo is LCL but measurement is missing. Update the cargo record first.",
                 )
                 return cleaned
             if rate_per_cbm is None:
                 self.add_error(
-                    "rate_per_cbm", "Rate per CBM is required for LCL invoices."
+                    "rate_per_cbm", "Freight rate is required for LCL invoices."
                 )
                 return cleaned
             self.instance.amount_charged = (
-                (loading.weight * rate_per_cbm)
+                (loading.lcl_billable_quantity * rate_per_cbm)
                 + document_handling_fee
-                + (loading.weight * pvoc_fee)
+                + (loading.lcl_billable_quantity * pvoc_fee)
             )
         elif flow_type == "fcl":
             # Ensure we don't accidentally keep an LCL rate.
@@ -1055,6 +1067,7 @@ class QuoteForm(forms.ModelForm):
             "estimated_arrival",
             "commodity",
             "cbm",
+            "lcl_unit",
             "rate_per_cbm",
             "rate_per_container",
             "document_handling_fee",
@@ -1141,7 +1154,8 @@ class QuoteForm(forms.ModelForm):
             "commodity": forms.TextInput(
                 attrs={"class": "form-control", "placeholder": "Commodity"}
             ),
-            "cbm": _decimal_text_widget(placeholder="Client CBM (LCL only)"),
+            "cbm": _decimal_text_widget(placeholder="Client LCL measurement"),
+            "lcl_unit": forms.Select(attrs={"class": "form-select"}),
             "rate_per_cbm": _decimal_text_widget(placeholder="e.g. 120"),
             "rate_per_container": _decimal_text_widget(placeholder="e.g. 2500"),
             "document_handling_fee": _decimal_text_widget(placeholder="e.g. 50"),
@@ -1159,6 +1173,7 @@ class QuoteForm(forms.ModelForm):
         cleaned = super().clean()
         client = cleaned.get("client")
         cargo_type = cleaned.get("cargo_type")
+        cleaned["lcl_unit"] = cleaned.get("lcl_unit") or "cbm"
         flow_type = cleaned.get("flow_type")
         item_number = cleaned.get("item_number")
         item_description = cleaned.get("item_description")
@@ -1382,6 +1397,25 @@ class BaseInlineFCLContainerFormSet(
     FCLContainerFormSetValidationMixin, BaseInlineFormSet
 ):
     pass
+
+
+class LCLLineForm(forms.Form):
+    description = forms.CharField(required=False, widget=forms.TextInput(attrs={"class": "form-control", "placeholder": "Item description"}))
+    quantity = forms.DecimalField(required=False, min_value=Decimal("0.01"), max_digits=12, decimal_places=2, widget=_decimal_text_widget(placeholder="Quantity"))
+    unit = forms.ChoiceField(required=False, choices=[("", "Select unit"), *Loading.LCL_UNIT_CHOICES], widget=forms.Select(attrs={"class": "form-select"}))
+    rate = forms.DecimalField(required=False, min_value=Decimal("0"), max_digits=12, decimal_places=2, widget=_decimal_text_widget(placeholder="Rate per CBM / tonne"))
+    pvoc_rate = forms.DecimalField(required=False, min_value=Decimal("0"), max_digits=12, decimal_places=2, widget=_decimal_text_widget(placeholder="PVOC per CBM / tonne"))
+
+    def clean(self):
+        cleaned = super().clean()
+        if any(cleaned.get(key) not in (None, "") for key in ("description", "quantity", "rate", "pvoc_rate")):
+            for key in ("description", "quantity", "unit", "rate"):
+                if cleaned.get(key) in (None, ""):
+                    self.add_error(key, "Required for a freight row.")
+        return cleaned
+
+
+LCLLineFormSet = formset_factory(LCLLineForm, extra=1, can_delete=True)
 
 
 QuoteContainerFormSet = inlineformset_factory(
@@ -1677,11 +1711,11 @@ class QuoteInvoiceConversionForm(forms.Form):
             return cleaned
 
         if quote.flow_type == "lcl":
-            if cleaned.get("measurement") is None and quote.cbm is None:
+            if not quote.lcl_lines and cleaned.get("measurement") is None and quote.cbm is None:
                 self.add_error(
                     "measurement", "Measurement / CBM is required for LCL invoices."
                 )
-            if cleaned.get("rate_per_cbm") is None:
+            if not quote.lcl_lines and cleaned.get("rate_per_cbm") is None:
                 self.add_error(
                     "rate_per_cbm", "Rate per CBM is required for LCL invoices."
                 )
