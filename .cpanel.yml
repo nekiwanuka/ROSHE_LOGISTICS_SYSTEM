@@ -23,6 +23,19 @@ deployment:
       tar -xf - -C "$DEPLOYPATH"'
     - /bin/cp "$REPOPATH/manage.py" "$REPOPATH/requirements.txt" "$DEPLOYPATH/"
     - >-
-      /bin/bash -c 'if [ ! -e "$DEPLOYPATH/passenger_wsgi.py" ] &&
-      [ ! -L "$DEPLOYPATH/passenger_wsgi.py" ]; then
-      /bin/cp "$REPOPATH/passenger_wsgi.py" "$DEPLOYPATH/passenger_wsgi.py"; fi'
+      /bin/bash -c 'set -e;
+      startup="$DEPLOYPATH/passenger_wsgi.py";
+      backup="$startup.bak";
+      initialized="$DEPLOYPATH/.cpanel-passenger-wsgi-initialized";
+      if [ ! -e "$initialized" ]; then
+        if { [ -e "$startup" ] || [ -L "$startup" ]; } &&
+           { [ ! -e "$backup" ] && [ ! -L "$backup" ]; }; then
+          /bin/cp -pP "$startup" "$backup";
+        fi;
+        /bin/touch "$initialized";
+      fi;
+      tmp=$(mktemp "$DEPLOYPATH/.passenger_wsgi.py.XXXXXX");
+      cleanup() { /bin/rm -f -- "$tmp"; };
+      trap cleanup EXIT;
+      /bin/cp -p "$REPOPATH/passenger_wsgi.py" "$tmp";
+      /bin/mv -fT "$tmp" "$startup"'
