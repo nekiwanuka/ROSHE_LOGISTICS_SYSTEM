@@ -866,6 +866,18 @@ class TransitForm(forms.ModelForm):
 class PaymentForm(forms.ModelForm):
     """Form for creating and updating payments"""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["rate_per_container"].label = "Freight Charges (Incl. PVOC) - USD"
+        self.fields["rate_per_container"].widget.attrs["placeholder"] = "Freight charge incl. PVOC"
+        loading_id = self.data.get("loading") if self.is_bound else self.initial.get("loading")
+        if not loading_id and self.instance.loading_id:
+            loading_id = self.instance.loading_id
+        if loading_id:
+            loading = Loading.objects.filter(pk=loading_id).first() if str(loading_id).isdigit() else None
+            if loading and loading.cargo_type == "freight_cargo" and loading.flow_type == "fcl":
+                self.fields.pop("pvoc_fee", None)
+
     class Meta:
         model = Payment
         fields = (
@@ -889,7 +901,7 @@ class PaymentForm(forms.ModelForm):
             ),
             "rate_per_cbm": _decimal_text_widget(placeholder="Rate per CBM (for LCL)"),
             "rate_per_container": _decimal_text_widget(
-                placeholder="Rate per Container (for FCL)"
+                placeholder="Freight charge incl. PVOC"
             ),
             "document_handling_fee": _decimal_text_widget(
                 placeholder="Document & Handling Fees (optional)"
@@ -970,6 +982,20 @@ class PaymentForm(forms.ModelForm):
             # Ensure we don't accidentally keep an LCL rate.
             cleaned["rate_per_cbm"] = None
             self.instance.rate_per_cbm = None
+            self._errors.pop("pvoc_fee", None)
+            if self.instance.pk and self.instance.document_version != "freight_v5":
+                document_handling_fee = self.instance.document_handling_fee or 0
+            else:
+                document_handling_fee = 0
+            cleaned["document_handling_fee"] = document_handling_fee
+            self.instance.document_handling_fee = document_handling_fee
+            if "pvoc_fee" in self.fields:
+                cleaned["pvoc_fee"] = self.instance.pvoc_fee or 0
+            else:
+                cleaned.pop("pvoc_fee", None)
+            if not self.instance.pk and not loading.fcl_freight_includes_pvoc:
+                self.instance.document_version = "freight_v4"
+                self.instance.pvoc_fee = loading.fcl_pvoc_total
             fcl_total = loading.fcl_freight_total
             if fcl_total is not None:
                 cleaned["rate_per_container"] = None
@@ -977,17 +1003,16 @@ class PaymentForm(forms.ModelForm):
                 self.instance.amount_charged = (
                     fcl_total
                     + document_handling_fee
-                    + (Decimal(loading.fcl_container_count) * pvoc_fee)
                 )
             elif rate_per_container is None:
                 self.add_error(
                     "rate_per_container",
-                    "Rate per container is required for FCL invoices.",
+                    "Freight Charges (Incl. PVOC) - USD is required for FCL invoices.",
                 )
                 return cleaned
             else:
                 self.instance.amount_charged = (
-                    rate_per_container + document_handling_fee + pvoc_fee
+                    rate_per_container + document_handling_fee
                 )
         else:
             self.add_error(
@@ -1187,9 +1212,10 @@ class QuoteForm(forms.ModelForm):
         document_handling_fee = cleaned.get("document_handling_fee") or 0
 
         cleaned["document_handling_fee"] = document_handling_fee
-        cleaned["pvoc_fee"] = 0
         self.instance.document_handling_fee = document_handling_fee
-        self.instance.pvoc_fee = 0
+        if cargo_type != "freight_cargo" or flow_type != "fcl":
+            cleaned["pvoc_fee"] = 0
+            self.instance.pvoc_fee = 0
 
         if not client:
             self.add_error("client", "Client is required.")
@@ -1267,6 +1293,11 @@ class QuoteForm(forms.ModelForm):
                 self.add_error("port_of_loading", "POL is required.")
             if not (cleaned.get("port_of_discharge") or "").strip():
                 self.add_error("port_of_discharge", "Destination is required.")
+            if self.instance.document_version == "freight_v5":
+                cleaned["document_handling_fee"] = 0
+                self.instance.document_handling_fee = 0
+            else:
+                cleaned["document_handling_fee"] = self.instance.document_handling_fee or 0
             cleaned["item_number"] = ""
             cleaned["ctns"] = None
             cleaned["rate_per_kg"] = None
@@ -1286,10 +1317,11 @@ class QuoteForm(forms.ModelForm):
             self.instance.gross_weight = None
             self.instance.commodity = ""
             self.instance.no_of_packages = ""
-            self.instance.pvoc_fee = 0
         elif cargo_type == "freight_cargo":
             self.add_error("flow_type", "Flow type is required for freight quotations.")
 
+        if "pvoc_fee" not in self.fields:
+            cleaned.pop("pvoc_fee", None)
         return cleaned
 
     def __init__(self, *args, **kwargs):
@@ -1328,19 +1360,18 @@ class FCLContainerLineForm(forms.ModelForm):
             "quantity",
             "container_size",
             "rate_per_container",
-            "pvoc_per_container",
             "container_numbers",
         )
         widgets = {
             "container_size": forms.Select(attrs={"class": "form-select"}),
             "rate_per_container": _decimal_text_widget(
-                placeholder="Rate per container"
+                placeholder="Freight charge incl. PVOC"
             ),
-            "pvoc_per_container": _decimal_text_widget(placeholder="PVOC"),
         }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["rate_per_container"].label = "Freight Charges (Incl. PVOC) - USD"
         self.fields["container_size"].choices = [
             choice
             for choice in self.fields["container_size"].choices
@@ -1593,7 +1624,8 @@ class QuoteInvoiceConversionForm(forms.Form):
         required=False,
         max_digits=12,
         decimal_places=2,
-        widget=_decimal_text_widget(placeholder="Rate per container"),
+        label="Freight Charges (Incl. PVOC) - USD",
+        widget=_decimal_text_widget(placeholder="Freight charge incl. PVOC"),
     )
     document_handling_fee = forms.DecimalField(
         required=False,
@@ -1603,6 +1635,7 @@ class QuoteInvoiceConversionForm(forms.Form):
     )
     pvoc_fee = forms.DecimalField(
         required=False,
+        min_value=Decimal("0"),
         max_digits=12,
         decimal_places=2,
         widget=_decimal_text_widget(placeholder="PVOC fee"),
@@ -1634,7 +1667,7 @@ class QuoteInvoiceConversionForm(forms.Form):
             initial.setdefault(
                 "document_handling_fee", quote.document_handling_fee or 0
             )
-            initial.setdefault("pvoc_fee", 0)
+            initial.setdefault("pvoc_fee", quote.fcl_pvoc_total if quote.flow_type == "fcl" else quote.pvoc_fee or 0)
         super().__init__(*args, **kwargs)
 
         if (
@@ -1648,6 +1681,8 @@ class QuoteInvoiceConversionForm(forms.Form):
             self.fields.pop("rate_per_container", None)
         elif getattr(quote, "flow_type", None) == "fcl":
             self.fields.pop("no_of_packages", None)
+            self.fields.pop("pvoc_fee", None)
+            self.fields.pop("document_handling_fee", None)
 
         if getattr(quote, "cargo_type", None) == "air_cargo":
             self.fields.pop("no_of_packages", None)
@@ -1733,11 +1768,20 @@ class QuoteInvoiceConversionForm(forms.Form):
                 if cleaned.get("rate_per_container") is None:
                     self.add_error(
                         "rate_per_container",
-                        "Rate per container is required for FCL invoices.",
+                        "Freight Charges (Incl. PVOC) - USD is required for FCL invoices.",
                     )
 
-        cleaned["document_handling_fee"] = cleaned.get("document_handling_fee") or 0
-        cleaned["pvoc_fee"] = cleaned.get("pvoc_fee") or 0
+        if quote.flow_type == "fcl":
+            cleaned["document_handling_fee"] = (
+                quote.document_handling_fee or 0
+                if quote.document_version != "freight_v5" else 0
+            )
+        else:
+            cleaned["document_handling_fee"] = cleaned.get("document_handling_fee") or 0
+        if quote.flow_type == "fcl":
+            cleaned["pvoc_fee"] = 0
+        else:
+            cleaned["pvoc_fee"] = cleaned.get("pvoc_fee") or 0
         return cleaned
 
 

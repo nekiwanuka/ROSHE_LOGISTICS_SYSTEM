@@ -13,6 +13,7 @@ from .forms import (
     ClientForm,
     InvoiceContainerFormSet,
     LoadingForm,
+    PaymentForm,
     PaymentTransactionForm,
     QuoteContainerFormSet,
     QuoteForm,
@@ -117,7 +118,7 @@ class MixedFCLDocumentTests(TestCase):
 
         for document, route in ((payment, "payment_invoice"), (quote, "quote_pdf"), (receipt, "payment_receipt")):
             with self.subTest(route=route):
-                self.assertEqual(document.document_version, "freight_v3")
+                self.assertEqual(document.document_version, "freight_v5")
                 url = reverse(route, args=[document.pk])
                 with patch("logistics.views.Paragraph", wraps=ReportLabParagraph) as paragraphs, patch("logistics.views.Table", wraps=ReportLabTable) as tables:
                     response = self.client.get(url)
@@ -236,17 +237,14 @@ class MixedFCLDocumentTests(TestCase):
             "containers-0-quantity": "1",
             "containers-0-container_size": "20ft",
             "containers-0-rate_per_container": "1000.00",
-            "containers-0-pvoc_per_container": "10.00",
             "containers-0-container_numbers": "MSCU001",
             "containers-1-quantity": "1",
             "containers-1-container_size": "20ft",
             "containers-1-rate_per_container": "1000.00",
-            "containers-1-pvoc_per_container": "10.00",
             "containers-1-container_numbers": "MSCU002",
             "containers-2-quantity": "1",
             "containers-2-container_size": "40ft_hc",
             "containers-2-rate_per_container": "1800.00",
-            "containers-2-pvoc_per_container": "20.00",
             "containers-2-container_numbers": "MSCU003",
         }
 
@@ -367,7 +365,10 @@ class MixedFCLDocumentTests(TestCase):
 
         self.assertEqual(form.fields["container_numbers"].widget.input_type, "hidden")
         self.assertFalse(form.fields["container_numbers"].required)
-        self.assertIn("pvoc_per_container", form.fields)
+        self.assertNotIn("pvoc_per_container", form.fields)
+        self.assertEqual(form.fields["rate_per_container"].label, "Freight Charges (Incl. PVOC) - USD")
+        self.assertNotIn("pvoc_fee", QuoteForm().fields)
+        self.assertNotIn("fcl_pvoc_fee", LoadingForm().fields)
         self.assertEqual(form.fields["quantity"].max_value, 1)
         self.assertTrue(form.fields["quantity"].widget.is_hidden)
 
@@ -820,8 +821,10 @@ class MixedFCLDocumentTests(TestCase):
             "destination": "Kampala",
             "currency": "USD",
             "document_handling_fee": "50.00",
+            "pvoc_fee": "800.00",
             "status": "draft",
             **self._container_management_data(),
+            "containers-2-rate_per_container": "2600.00",
         }
 
         response = self.client.post(reverse("quote_create"), data)
@@ -829,15 +832,32 @@ class MixedFCLDocumentTests(TestCase):
         self.assertEqual(response.status_code, 302)
         quote = Quote.objects.get()
         self.assertEqual(quote.container_lines.count(), 3)
-        self.assertEqual(quote.amount_quoted, Decimal("3890.00"))
-        self.assertEqual(quote.container_lines.first().total_amount, Decimal("1010.00"))
+        self.assertEqual(quote.amount_quoted, Decimal("4600.00"))
+        self.assertEqual(quote.document_handling_fee, Decimal("0.00"))
+        self.assertEqual(quote.container_lines.first().total_amount, Decimal("1000.00"))
+        self.assertEqual(quote.fcl_pvoc_total, Decimal("0.00"))
+        self.assertEqual(quote.pvoc_fee, Decimal("0.00"))
         self.assertEqual(quote.container_size, "20ft")
         self.assertNotIn(
             "dry", quote.container_lines.first().get_container_size_display().lower()
         )
-        pdf_response = self.client.get(reverse("quote_pdf", args=[quote.pk]))
+        with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+            pdf_response = self.client.get(reverse("quote_pdf", args=[quote.pk]))
         self.assertEqual(pdf_response.status_code, 200)
         self.assertEqual(pdf_response["Content-Type"], "application/pdf")
+        pvoc_rows = [row for call in tables.call_args_list for row in call.args[0] if "PVOC" in row]
+        self.assertEqual(pvoc_rows, [])
+        self.assertFalse(any("Documentation & Handling Fees" in row for call in tables.call_args_list for row in call.args[0]))
+        summary = next(call for call in tables.call_args_list if call.args[0][0] == ["", "Grand Total (USD)", "4,600.00"])
+        self.assertEqual(summary.args[0], [
+            ["", "Grand Total (USD)", "4,600.00"],
+        ])
+        items = next(call for call in tables.call_args_list if call.args[0][0][0] == "ITEM NO.")
+        self.assertEqual(items.args[0][0][-2:], ["Freight Charges (Incl. PVOC) - USD", "AMOUNT\n(USD)"])
+        self.assertEqual(items.args[0][1][-2:], ["1,000.00", "1,000.00"])
+        self.assertEqual(summary.kwargs["colWidths"][-1], items.kwargs["colWidths"][-1])
+        self.assertAlmostEqual(sum(summary.kwargs["colWidths"]), sum(items.kwargs["colWidths"]))
+        self.assertEqual(summary.kwargs["hAlign"], items.kwargs["hAlign"])
 
     def test_quote_create_accepts_missing_container_numbers(self):
         container_data = self._container_management_data()
@@ -869,6 +889,7 @@ class MixedFCLDocumentTests(TestCase):
             origin="Mombasa",
             destination="Kampala",
             document_handling_fee=Decimal("50.00"),
+            pvoc_fee=Decimal("800.00"),
             status="accepted",
             created_by=self.user,
         )
@@ -877,8 +898,8 @@ class MixedFCLDocumentTests(TestCase):
             "port_of_loading": "Mombasa",
             "port_of_discharge": "Kampala",
             "document_handling_fee": "50.00",
-            "pvoc_fee": "25.00",
             **self._container_management_data(),
+            "containers-2-rate_per_container": "2600.00",
         }
 
         response = self.client.post(
@@ -893,11 +914,13 @@ class MixedFCLDocumentTests(TestCase):
         self.assertEqual(payment.loading.port_of_loading, "Mombasa")
         self.assertEqual(payment.loading.port_of_discharge, "Kampala")
         self.assertEqual(payment.loading.container_lines.count(), 3)
-        self.assertEqual(payment.amount_charged, Decimal("3890.00"))
-        self.assertEqual(payment.pvoc_total, Decimal("40.00"))
+        self.assertEqual(payment.amount_charged, Decimal("4600.00"))
+        self.assertEqual(payment.document_handling_fee, Decimal("0.00"))
+        self.assertEqual(payment.pvoc_total, Decimal("0.00"))
+        self.assertTrue(payment.loading.fcl_freight_includes_pvoc)
         self.assertEqual(
             payment.loading.container_lines.first().total_amount,
-            Decimal("1010.00"),
+            Decimal("1000.00"),
         )
         self.assertEqual(
             payment.loading.container_lines.last().container_size, "40ft_hc"
@@ -918,7 +941,9 @@ class MixedFCLDocumentTests(TestCase):
             "destination": "Kampala",
             "currency": "USD",
             "create_invoice": "1",
+            "fcl_pvoc_fee": "800.00",
             **self._container_management_data(),
+            "containers-2-rate_per_container": "2600.00",
         }
 
         response = self.client.post(reverse("loading_create"), data)
@@ -927,10 +952,10 @@ class MixedFCLDocumentTests(TestCase):
         loading = Loading.objects.get()
         self.assertEqual(loading.container_lines.count(), 3)
         self.assertEqual(loading.fcl_container_count, 3)
-        self.assertEqual(loading.fcl_freight_total, Decimal("3800.00"))
+        self.assertEqual(loading.fcl_freight_total, Decimal("4600.00"))
         payment = Payment.objects.get(loading=loading)
-        self.assertEqual(payment.amount_charged, Decimal("3840.00"))
-        self.assertEqual(payment.pvoc_total, Decimal("40.00"))
+        self.assertEqual(payment.amount_charged, Decimal("4600.00"))
+        self.assertEqual(payment.pvoc_total, Decimal("0.00"))
         self.assertEqual(response.url, reverse("payment_detail", args=[payment.pk]))
 
     def test_saved_mixed_fcl_can_be_invoiced_without_single_rate(self):
@@ -967,4 +992,282 @@ class MixedFCLDocumentTests(TestCase):
 
         self.assertEqual(response.status_code, 302)
         payment = Payment.objects.get(loading=loading)
-        self.assertEqual(payment.amount_charged, Decimal("3925.00"))
+        self.assertEqual(payment.amount_charged, Decimal("3800.00"))
+        self.assertEqual(payment.pvoc_fee, Decimal("0.00"))
+        self.assertEqual(payment.document_handling_fee, Decimal("0.00"))
+
+    def test_fcl_inclusive_rates_have_no_separate_pvoc_for_one_or_four_containers(self):
+        for container_count in (1, 4):
+            with self.subTest(container_count=container_count):
+                containers = {
+                    "containers-TOTAL_FORMS": str(container_count),
+                    "containers-INITIAL_FORMS": "0",
+                    "containers-MIN_NUM_FORMS": "0",
+                    "containers-MAX_NUM_FORMS": "1000",
+                }
+                for index in range(container_count):
+                    containers.update({
+                        f"containers-{index}-quantity": "1",
+                        f"containers-{index}-container_size": "20ft",
+                        f"containers-{index}-container_numbers": f"TEST-{container_count}-{index}",
+                        f"containers-{index}-rate_per_container": "2800.00" if index == 0 else "2000.00",
+                    })
+                response = self.client.post(reverse("loading_create"), {
+                    "client": str(self.customer.pk), "cargo_type": "freight_cargo",
+                    "flow_type": "fcl", "port_of_loading": "Nansha", "port_of_discharge": "Kampala",
+                    "loading_date": timezone.now().strftime("%Y-%m-%dT%H:%M"),
+                    "origin": "Nansha", "destination": "Kampala", "currency": "USD",
+                    "fcl_pvoc_fee": "800.00", "create_invoice": "1", **containers,
+                })
+                self.assertEqual(response.status_code, 302)
+                payment = Payment.objects.latest("pk")
+                self.assertEqual(payment.loading.fcl_container_count, container_count)
+                self.assertEqual(payment.pvoc_total, Decimal("0"))
+                self.assertEqual(payment.amount_charged, Decimal(container_count * 2000 + 800))
+                receipt = PaymentTransaction.objects.create(
+                    payment=payment, amount=Decimal("100"), payment_method="cash",
+                    received_by="Accounts", verification_status="approved", created_by=self.user,
+                )
+                for route, document in (("payment_invoice", payment), ("payment_receipt", receipt)):
+                    with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+                        pdf = self.client.get(reverse(route, args=[document.pk]))
+                    self.assertEqual(pdf.status_code, 200)
+                    rows = [row for call in tables.call_args_list for row in call.args[0]]
+                    pvoc_rows = [row for row in rows if any(
+                        (cell.getPlainText() if isinstance(cell, ReportLabParagraph) else cell) == "PVOC"
+                        for cell in row
+                    )]
+                    self.assertEqual(pvoc_rows, [])
+
+    def test_legacy_fcl_pvoc_is_retained_billed_and_displayed(self):
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            fcl_pvoc_fee=None, fcl_freight_includes_pvoc=False, created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=4, container_size="20ft", rate_per_container=Decimal("2000"),
+            pvoc_per_container=Decimal("200"), container_numbers="A, B, C, D",
+        )
+        payment = Payment.objects.create(
+            loading=loading, document_version="freight_v3", amount_charged=0,
+            balance=0, created_by=self.user,
+        )
+        self.assertEqual(loading.container_lines.get().pvoc_per_container, Decimal("200"))
+        self.assertEqual(payment.pvoc_total, Decimal("800"))
+        self.assertEqual(payment.amount_charged, Decimal("8800"))
+        with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+            self.assertEqual(self.client.get(reverse("payment_invoice", args=[payment.pk])).status_code, 200)
+        self.assertTrue(any("PVOC" == cell for call in tables.call_args_list for row in call.args[0] for cell in row))
+
+    def test_legacy_invoice_inherits_loading_pvoc_and_preserves_stored_value(self):
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            fcl_pvoc_fee=Decimal("800"), fcl_freight_includes_pvoc=False, created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=4, container_size="20ft", rate_per_container=Decimal("2000"),
+            container_numbers="A, B, C, D",
+        )
+        response = self.client.post(reverse("payment_create_with_loading", args=[loading.pk]), {
+            "loading": str(loading.pk), "document_handling_fee": "50.00",
+        })
+        self.assertEqual(response.status_code, 302)
+        payment = Payment.objects.get(loading=loading)
+        self.assertEqual(payment.amount_charged, Decimal("8800"))
+        response = self.client.post(reverse("payment_update", args=[payment.pk]), {
+            "loading": str(loading.pk), "document_handling_fee": "50.00", "pvoc_fee": "0",
+        })
+        self.assertEqual(response.status_code, 302)
+        payment.refresh_from_db()
+        loading.refresh_from_db()
+        self.assertEqual(payment.amount_charged, Decimal("8800"))
+        self.assertEqual(payment.pvoc_total, Decimal("800"))
+        self.assertEqual(loading.fcl_pvoc_fee, Decimal("800"))
+
+    def test_fcl_invoice_compact_totals_follow_payment_status(self):
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=4, container_size="20ft", rate_per_container=Decimal("2200"),
+            container_numbers="A, B, C, D",
+        )
+        payment = Payment.objects.create(
+            loading=loading, document_handling_fee=Decimal("50"), pvoc_fee=Decimal("800"),
+            amount_charged=0, balance=0, created_by=self.user,
+        )
+        url = reverse("payment_invoice", args=[payment.pk])
+        expected_charges = []
+        with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+            self.assertEqual(self.client.get(url).status_code, 200)
+        summary = next(call for call in tables.call_args_list if call.args[0][0] == ["", "Total Amount Due (USD)", "8,800.00"])
+        self.assertEqual(summary.args[0], [["", "Total Amount Due (USD)", "8,800.00"]])
+        items = next(call for call in tables.call_args_list if call.args[0][0][0] == "ITEM NO.")
+        self.assertEqual(items.args[0][0][-2:], ["Freight Charges (Incl. PVOC) - USD", "AMOUNT\n(USD)"])
+        self.assertEqual(summary.kwargs["colWidths"][-1], items.kwargs["colWidths"][-1])
+        self.assertAlmostEqual(sum(summary.kwargs["colWidths"]), sum(items.kwargs["colWidths"]))
+        self.assertEqual(summary.kwargs["hAlign"], items.kwargs["hAlign"])
+
+        PaymentTransaction.objects.create(
+            payment=payment, amount=Decimal("2000"), payment_method="cash",
+            received_by="Accounts", verification_status="approved", created_by=self.user,
+        )
+        with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+            self.assertEqual(self.client.get(url).status_code, 200)
+        summary = next(call for call in tables.call_args_list if call.args[0][0] == ["", "Total (USD)", "8,800.00"])
+        self.assertEqual(summary.args[0], [
+            ["", "Total (USD)", "8,800.00"], ["", "Amount Due (USD)", "6,800.00"],
+        ])
+
+    def test_legacy_quote_converts_with_its_original_pvoc_and_rates(self):
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            status="accepted", document_version="freight_v3", created_by=self.user,
+        )
+        quote.container_lines.create(
+            quantity=4, container_size="20ft", rate_per_container=Decimal("2000"),
+            pvoc_per_container=Decimal("200"),
+        )
+        quote.save()
+        self.assertEqual(quote.amount_quoted, Decimal("8800"))
+        response = self.client.post(reverse("quote_convert_to_invoice", args=[quote.pk]), {
+            "currency": "USD", "port_of_loading": "Nansha", "port_of_discharge": "Kampala",
+            **self._container_management_data(),
+        })
+        self.assertEqual(response.status_code, 302)
+        quote.refresh_from_db()
+        self.assertEqual(quote.amount_quoted, Decimal("8800"))
+        self.assertEqual(quote.container_lines.get().pvoc_per_container, Decimal("200"))
+        payment = quote.loading.payment
+        self.assertEqual(payment.pvoc_total, Decimal("800"))
+        self.assertEqual(payment.amount_charged, Decimal("8800"))
+        self.assertEqual(payment.document_version, "freight_v3")
+
+    @override_settings(STORAGES={
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    })
+    def test_fcl_existing_forms_hide_pvoc_and_preserve_historical_billing(self):
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            status="accepted", document_version="freight_v4", pvoc_fee=Decimal("700"),
+            created_by=self.user,
+        )
+        line = quote.container_lines.create(
+            quantity=2, container_size="20ft", rate_per_container=Decimal("1000"),
+            pvoc_per_container=Decimal("350"),
+        )
+        self.assertEqual(line.total_amount, Decimal("2000"))
+        self.assertEqual(quote.pvoc_fee, Decimal("700"))
+        quote.save()
+        self.assertEqual(quote.amount_quoted, Decimal("2700"))
+        self.assertNotIn("pvoc_fee", QuoteForm(instance=quote).fields)
+        self.assertNotIn("pvoc_fee", QuoteInvoiceConversionForm(quote=quote).fields)
+        self.assertNotIn("pvoc_per_container", QuoteContainerFormSet(instance=quote).empty_form.fields)
+        for route in ("quote_update", "quote_convert_to_invoice"):
+            response = self.client.get(reverse(route, args=[quote.pk]))
+            self.assertNotContains(response, 'name="pvoc_fee"')
+            self.assertNotContains(response, 'name="containers-0-pvoc_per_container"')
+
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            fcl_pvoc_fee=Decimal("700"), fcl_freight_includes_pvoc=False, created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=2, container_size="20ft", rate_per_container=Decimal("1000"),
+            pvoc_per_container=Decimal("350"), container_numbers="A, B",
+        )
+        payment = Payment.objects.create(
+            loading=loading, pvoc_fee=Decimal("700"), amount_charged=0, balance=0,
+            created_by=self.user,
+        )
+        self.assertEqual(payment.amount_charged, Decimal("2700"))
+        self.assertEqual(payment.pvoc_fee, Decimal("700"))
+        self.assertNotIn("fcl_pvoc_fee", LoadingForm(instance=loading).fields)
+        self.assertNotIn("pvoc_fee", PaymentForm(instance=payment).fields)
+        response = self.client.get(reverse("loading_update", args=[loading.pk]))
+        self.assertNotContains(response, 'name="fcl_pvoc_fee"')
+        self.assertNotContains(response, 'name="containers-0-pvoc_per_container"')
+        response = self.client.get(reverse("payment_detail", args=[payment.pk]))
+        self.assertContains(response, ">PVOC<")
+        PaymentTransaction.objects.create(
+            payment=payment, amount=Decimal("500"), payment_method="cash",
+            received_by="Accounts", verification_status="approved", created_by=self.user,
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.amount_paid, Decimal("500"))
+        self.assertEqual(payment.balance, Decimal("2200"))
+        payment.save()
+        self.assertEqual(payment.amount_charged, Decimal("2700"))
+        self.assertEqual(payment.balance, Decimal("2200"))
+
+    def test_new_fcl_never_charges_documentation_or_handling_fees(self):
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            status="accepted", document_handling_fee=Decimal("50"), created_by=self.user,
+        )
+        quote.container_lines.create(
+            quantity=2, container_size="20ft", rate_per_container=Decimal("1000"),
+        )
+        quote.save()
+        self.assertEqual(quote.document_handling_fee, Decimal("0"))
+        self.assertEqual(quote.amount_quoted, Decimal("2000"))
+        self.assertNotIn("document_handling_fee", QuoteInvoiceConversionForm(quote=quote).fields)
+
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            handling_fees=Decimal("50"), created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=2, container_size="20ft", rate_per_container=Decimal("1000"),
+            container_numbers="A, B",
+        )
+        response = self.client.post(reverse("payment_create_with_loading", args=[loading.pk]), {
+            "loading": str(loading.pk), "document_handling_fee": "50",
+        })
+        self.assertEqual(response.status_code, 302)
+        payment = Payment.objects.get(loading=loading)
+        self.assertEqual(payment.document_handling_fee, Decimal("0"))
+        self.assertEqual(payment.amount_charged, Decimal("2000"))
+        with patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+            self.assertEqual(self.client.get(reverse("payment_invoice", args=[payment.pk])).status_code, 200)
+        self.assertFalse(any("Documentation & Handling Fees" in row for call in tables.call_args_list for row in call.args[0]))
+
+    def test_historical_fcl_documentation_fee_is_preserved_on_conversion_and_payment(self):
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            status="accepted", document_version="freight_v4",
+            document_handling_fee=Decimal("50"), pvoc_fee=Decimal("700"), created_by=self.user,
+        )
+        quote.container_lines.create(
+            quantity=1, container_size="20ft", rate_per_container=Decimal("1000"),
+        )
+        quote.save()
+        self.assertEqual(quote.amount_quoted, Decimal("1750"))
+        response = self.client.post(reverse("quote_convert_to_invoice", args=[quote.pk]), {
+            "currency": "USD", "port_of_loading": "Nansha", "port_of_discharge": "Kampala",
+            "document_handling_fee": "0",
+            "containers-TOTAL_FORMS": "1", "containers-INITIAL_FORMS": "0",
+            "containers-MIN_NUM_FORMS": "0", "containers-MAX_NUM_FORMS": "1000",
+            "containers-0-quantity": "1", "containers-0-container_size": "20ft",
+            "containers-0-rate_per_container": "1000", "containers-0-container_numbers": "A",
+        })
+        self.assertEqual(response.status_code, 302)
+        quote.refresh_from_db()
+        payment = quote.loading.payment
+        self.assertEqual(quote.document_handling_fee, Decimal("50"))
+        self.assertEqual(payment.document_handling_fee, Decimal("50"))
+        self.assertEqual(payment.pvoc_total, Decimal("700"))
+        self.assertEqual(payment.amount_charged, Decimal("1750"))
+        PaymentTransaction.objects.create(
+            payment=payment, amount=Decimal("500"), payment_method="cash",
+            received_by="Accounts", verification_status="approved", created_by=self.user,
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.balance, Decimal("1250"))

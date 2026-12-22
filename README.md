@@ -2,6 +2,8 @@
 
 Roshe Logistics System is a Django 4.2 web application for managing clients, cargo/loadings, transits, payments, container returns, reports (PDF), and audit logs.
 
+For new FCL quotations, loadings, and invoices, enter **Freight Charges (Incl. PVOC) - USD** per container. The entered rate already includes PVOC; it is multiplied by the applicable container quantity without adding a separate PVOC or documentation/handling fee. Existing FCL records retain their original billing terms. LCL PVOC and documentation/handling fees, and air cargo handling fees, are unchanged.
+
 ## Deploy on cPanel (Python App)
 
 ### 1) Upload project files
@@ -30,6 +32,18 @@ Minimum required:
 - `DEBUG=False`
 - `ALLOWED_HOSTS=your-domain.com,www.your-domain.com`
 - `CSRF_TRUSTED_ORIGINS=https://your-domain.com,https://www.your-domain.com`
+
+#### Move from roshe.devtownhosting.com to app.roshegroup.com (separate cPanel accounts)
+
+The old and new hostnames are in different cPanel accounts. Deploy a separate copy of the application and migrate a production database backup; do not assume that either account can access the other's application root or database.
+
+1. On the old cPanel account, back up the production database and application configuration. Identify the actual database engine and preserve the existing `SECRET_KEY` securely; do not commit it to Git. Keep the old site live while preparing the new account.
+2. On the `roshegroup.com` cPanel account, add `app.roshegroup.com`, enable HTTPS, and create a separate Python application. If DNS is managed elsewhere, point the subdomain to the new hosting account using the DNS records supplied by that provider.
+3. Deploy the same application version to the new account and restore the production backup into its own database. If production uses PostgreSQL, restore it into the new PostgreSQL database and set the new account's `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD`. Do not reuse the old account's database credentials. Keep the existing `SECRET_KEY` so signed links and sessions remain compatible.
+4. In the new account, set `ALLOWED_HOSTS=app.roshegroup.com` and `CSRF_TRUSTED_ORIGINS=https://app.roshegroup.com`; keep `DEBUG=False`. The old account can keep its existing hostname settings until cutover. If a proxy terminates HTTPS, configure `SECURE_PROXY_SSL_HEADER` only if the proxy reliably sets the header.
+5. Run `python manage.py migrate` and `python manage.py collectstatic --noinput` in the new application, then restart it. Test login, existing records, quotation/invoice/receipt PDFs, and email or WhatsApp links from the new hostname before directing users there.
+6. Before cutover, pause writes on the old application and take a final backup. Restore any changes made after the initial backup into the new database (or use a controlled final restore), then switch users to the new hostname. Verify the new site before retiring the old one.
+7. If you control the old cPanel account, configure a permanent redirect from `roshe.devtownhosting.com` to `https://app.roshegroup.com` there, preserving paths and query strings. Keep it active for a transition period so old bookmarks and links continue to work.
 
 Database (example for Postgres):
 

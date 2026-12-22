@@ -32,7 +32,7 @@
                                         data-cargo-type="{{ obj.cargo_type|default:'' }}"
                                         data-flow-type="{{ obj.flow_type|default:'' }}"
                                         data-currency="{{ obj.currency|default:'USD' }}"
-                                        data-fcl-total="{{ obj.fcl_freight_total|default:'' }}"
+                                        data-fcl-total="{{ obj.fcl_freight_total|default_if_none:'' }}"
                                         data-fcl-count="{{ obj.fcl_container_count|default:'0' }}"
                                         data-item-number="{{ obj.item_number|default:'' }}"
                                         data-description="{{ obj.item_description|default:'' }}"
@@ -86,7 +86,7 @@
                             </div>
                             <div class="col-md-6">
                                 <div class="mb-3" id="rate-per-container-group">
-                                    <label for="{{ form.rate_per_container.id_for_label }}" class="form-label">Rate per Container</label>
+                                    <label for="{{ form.rate_per_container.id_for_label }}" class="form-label" id="fcl-rate-label">Freight Charges (Incl. PVOC) - USD</label>
                                     {{ form.rate_per_container }}
                                     {% if form.rate_per_container.errors %}<div class="text-danger">{{ form.rate_per_container.errors }}</div>{% endif %}
                                     <small class="text-muted">Use this for FCL cargo.</small>
@@ -103,12 +103,12 @@
                             <small class="text-muted">Optional extra charges to include on the invoice.</small>
                         </div>
 
-                        <div class="mb-3" id="pvoc-fee-group">
-                            <label for="{{ form.pvoc_fee.id_for_label }}" class="form-label">PVOC</label>
+                        {% if form.pvoc_fee %}<div class="mb-3" id="pvoc-fee-group">
+                            <label for="{{ form.pvoc_fee.id_for_label }}" class="form-label" id="pvoc-fee-label">PVOC</label>
                             {{ form.pvoc_fee }}
                             {% if form.pvoc_fee.errors %}<div class="text-danger">{{ form.pvoc_fee.errors }}</div>{% endif %}
-                            <small class="text-muted">LCL: PVOC is per CBM for light cargo or per metric tonne for heavy cargo. FCL: per container.</small>
-                        </div>
+                            <small class="text-muted" id="pvoc-fee-help">Enter the applicable PVOC fee.</small>
+                        </div>{% endif %}
 
                         <div class="mb-3">
                             <label class="form-label">Amount Charged (auto)</label>
@@ -187,6 +187,11 @@
         const containerInput = document.getElementById('{{ form.rate_per_container.id_for_label }}');
         const documentHandlingInput = document.getElementById('{{ form.document_handling_fee.id_for_label }}');
         const pvocFeeInput = document.getElementById('{{ form.pvoc_fee.id_for_label }}');
+        const pvocFeeLabel = document.getElementById('pvoc-fee-label');
+        const pvocFeeHelp = document.getElementById('pvoc-fee-help');
+        const existingInvoice = {{ payment|yesno:"true,false" }};
+        const fclRateLabel = document.getElementById('fcl-rate-label');
+        let previousLoading = {% if form.is_bound or payment %}loadingSelect.value{% else %}null{% endif %};
 
         function parseMoney(value) {
             const parsed = parseFloat(String(value || '').replace(/,/g, ''));
@@ -219,6 +224,8 @@
             const selected = loadingSelect.options[loadingSelect.selectedIndex];
             const cargoType = (selected && selected.dataset && selected.dataset.cargoType) ? selected.dataset.cargoType : '';
             const flow = (selected && selected.dataset && selected.dataset.flowType) ? selected.dataset.flowType : '';
+            const loadingChanged = previousLoading !== loadingSelect.value;
+            previousLoading = loadingSelect.value;
 
             if (cargoType === 'air_cargo') {
                 setGroupEnabled(cbmGroup, cbmInput, false);
@@ -242,32 +249,33 @@
             }
 
             if (airCargoDetails) airCargoDetails.style.display = 'none';
-            setGroupEnabled(documentHandlingGroup, documentHandlingInput, true);
-            setGroupEnabled(pvocFeeGroup, pvocFeeInput, true);
+            setGroupEnabled(documentHandlingGroup, documentHandlingInput, flow === 'lcl');
             if (documentHandlingInput) documentHandlingInput.required = false;
-            if (pvocFeeInput) pvocFeeInput.required = false;
 
             if (flow === 'lcl') {
+                setGroupEnabled(pvocFeeGroup, pvocFeeInput, true);
+                if (pvocFeeInput) pvocFeeInput.required = false;
+                if (pvocFeeLabel) pvocFeeLabel.textContent = 'PVOC Rate';
+                if (pvocFeeHelp) pvocFeeHelp.textContent = 'Per CBM for light cargo or per metric tonne for heavy cargo.';
+                if (loadingChanged && !existingInvoice && pvocFeeInput) pvocFeeInput.value = '';
                 setGroupEnabled(cbmGroup, cbmInput, true);
                 if (cbmInput) cbmInput.required = !Array.from(document.querySelectorAll('.lcl-row:not(.d-none) input[name$="-description"]')).some(input => input.value.trim());
                 setGroupEnabled(containerGroup, containerInput, false);
                 if (amountPreview && !{{ payment|yesno:"true,false" }}) amountPreview.value = 'Will calculate after saving';
             } else if (flow === 'fcl') {
+                if (fclRateLabel) fclRateLabel.textContent = 'Freight Charges (Incl. PVOC) - USD';
+                if (containerInput) containerInput.placeholder = 'Freight charge incl. PVOC';
+                setGroupEnabled(pvocFeeGroup, pvocFeeInput, false);
                 setGroupEnabled(cbmGroup, cbmInput, false);
-                const hasContainerRows = parseMoney(selected.dataset.fclTotal) > 0;
+                const hasContainerRows = selected.dataset.fclTotal !== '';
                 setGroupEnabled(containerGroup, containerInput, !hasContainerRows);
-                if (amountPreview && !{{ payment|yesno:"true,false" }}) {
-                    if (hasContainerRows) {
-                        const freight = parseMoney(selected.dataset.fclTotal);
-                        const fees = parseMoney(documentHandlingInput && documentHandlingInput.value);
-                        const pvoc = parseMoney(pvocFeeInput && pvocFeeInput.value) * parseMoney(selected.dataset.fclCount);
-                        amountPreview.value = (selected.dataset.currency || 'USD') + ' ' + (freight + fees + pvoc).toFixed(2);
-                    } else {
-                        amountPreview.value = 'Will calculate after saving';
-                    }
+                if (amountPreview) {
+                    const freight = hasContainerRows ? parseMoney(selected.dataset.fclTotal) : parseMoney(containerInput && containerInput.value);
+                    amountPreview.value = (selected.dataset.currency || 'USD') + ' ' + freight.toFixed(2);
                 }
             } else {
                 // No cargo selected yet (or legacy data) -> show both, no browser-required.
+                setGroupEnabled(pvocFeeGroup, pvocFeeInput, true);
                 if (cbmGroup) cbmGroup.style.display = '';
                 if (containerGroup) containerGroup.style.display = '';
                 if (cbmInput) { cbmInput.disabled = false; cbmInput.required = false; }
@@ -280,7 +288,7 @@
         if (loadingSelect) {
             loadingSelect.addEventListener('change', updateRateFields);
         }
-        [documentHandlingInput, pvocFeeInput].forEach(function(input) {
+        [documentHandlingInput, pvocFeeInput, containerInput].forEach(function(input) {
             if (input) input.addEventListener('input', updateRateFields);
         });
         updateRateFields();

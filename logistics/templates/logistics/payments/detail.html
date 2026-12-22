@@ -76,6 +76,10 @@
                 <div class="card-body">
                     <h5 class="card-title">Financial Summary</h5>
                     <dl class="row mb-0">
+                        {% if payment.loading.flow_type == 'fcl' and payment.loading.cargo_type != 'air_cargo' %}
+                        <dt class="col-6">{% if payment.document_version == "freight_v5" %}Freight Charges (Incl. PVOC) - USD{% else %}FCL Freight{% endif %}</dt>
+                        <dd class="col-6 text-end">{{ payment.loading.currency|default:"USD" }} {{ payment.loading.fcl_freight_total|default_if_none:payment.rate_per_container|floatformat:2|intcomma }}</dd>
+                        {% endif %}
                         <dt class="col-6">Amount Charged</dt>
                         <dd class="col-6 text-end fw-bold">{{ payment.loading.currency|default:"USD" }} {{ payment.amount_charged|floatformat:2|intcomma }}</dd>
                         {% if payment.document_handling_fee and payment.document_handling_fee > 0 %}
@@ -90,7 +94,7 @@
                                 {% if payment.loading.flow_type == 'lcl' %}
                                     Per CBM / metric tonne
                                 {% elif payment.loading.flow_type == 'fcl' %}
-                                    Per container
+                                    {% if payment.document_version == 'freight_v4' %}Shipment total{% else %}Per container{% endif %}
                                 {% endif %}
                             </div>
                         </dd>

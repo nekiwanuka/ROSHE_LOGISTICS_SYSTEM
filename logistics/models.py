@@ -287,6 +287,9 @@ class Loading(models.Model):
     container_size = models.CharField(
         max_length=20, choices=CONTAINER_SIZE_CHOICES, blank=True
     )
+    # NULL identifies loadings created under the legacy per-container PVOC rules.
+    fcl_pvoc_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0, null=True, blank=True)
+    fcl_freight_includes_pvoc = models.BooleanField(default=True)
     origin = models.CharField(max_length=255, blank=True)
     destination = models.CharField(max_length=255)
     created_by = models.ForeignKey(
@@ -365,13 +368,19 @@ class Loading(models.Model):
 
     @property
     def fcl_pvoc_total(self):
+        if self.fcl_freight_includes_pvoc:
+            return Decimal("0")
+        if self.fcl_pvoc_fee is not None:
+            return self.fcl_pvoc_fee
+        return self.legacy_fcl_pvoc_total
+
+    @property
+    def legacy_fcl_pvoc_total(self):
         if not self.pk:
             return Decimal("0")
         return sum(
-            (
-                Decimal(line.quantity) * (line.pvoc_per_container or Decimal("0"))
-                for line in self.container_lines.all()
-            ),
+            (Decimal(line.quantity) * (line.pvoc_per_container or Decimal("0"))
+             for line in self.container_lines.all()),
             Decimal("0"),
         )
 
@@ -403,9 +412,10 @@ class LoadingContainerLine(models.Model):
 
     @property
     def total_amount(self):
-        return Decimal(self.quantity) * (
-            self.rate_per_container + (self.pvoc_per_container or Decimal("0"))
-        )
+        rate = self.rate_per_container
+        if not self.loading.fcl_freight_includes_pvoc and self.loading.fcl_pvoc_fee is None:
+            rate += self.pvoc_per_container or Decimal("0")
+        return Decimal(self.quantity) * rate
 
     def __str__(self):
         return f"{self.quantity} x {self.get_container_size_display()}"
@@ -486,6 +496,8 @@ class Payment(models.Model):
         ("current", "Current"),
         ("freight_v2", "LFC/HFC item billing"),
         ("freight_v3", "Updated freight document terms"),
+        ("freight_v4", "Shipment-level FCL PVOC"),
+        ("freight_v5", "PVOC-inclusive FCL freight"),
     )
 
     PAYMENT_METHOD_CHOICES = (
@@ -526,7 +538,7 @@ class Payment(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="freight_v3",
+        default="freight_v5",
         editable=False,
     )
     created_by = models.ForeignKey(
@@ -587,6 +599,13 @@ class Payment(models.Model):
 
     def save(self, *args, **kwargs):
         # Automatically calculate amount charged from rate fields when possible.
+        is_fcl = self.loading.cargo_type == "freight_cargo" and self.loading.flow_type == "fcl"
+        if is_fcl and self._state.adding and self.document_version == "freight_v5" and not self.loading.fcl_freight_includes_pvoc:
+            self.document_version = "freight_v4"
+            if not self.pvoc_fee:
+                self.pvoc_fee = self.loading.fcl_pvoc_total
+        if is_fcl and self.document_version == "freight_v5":
+            self.document_handling_fee = Decimal("0")
         fee = self.document_handling_fee or 0
         pvoc_fee = self.pvoc_total
         freight_amount = None
@@ -629,14 +648,14 @@ class Payment(models.Model):
         ):
             return self.loading.lcl_billable_quantity * pvoc_fee
         if getattr(self.loading, "flow_type", None) == "fcl":
-            container_count = sum(
-                line.quantity for line in self.loading.container_lines.all()
-            )
+            if self.document_version == "freight_v5":
+                return Decimal("0")
+            if self.document_version == "freight_v4":
+                return pvoc_fee
+            container_count = self.loading.fcl_container_count
             if container_count:
-                line_pvoc_total = self.loading.fcl_pvoc_total
-                if line_pvoc_total:
-                    return line_pvoc_total
-                return Decimal(container_count) * pvoc_fee
+                return self.loading.legacy_fcl_pvoc_total or Decimal(container_count) * pvoc_fee
+            return pvoc_fee
         return pvoc_fee
 
 
@@ -771,7 +790,7 @@ class Quote(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="freight_v3",
+        default="freight_v5",
         editable=False,
     )
     notes = models.TextField(blank=True)
@@ -797,6 +816,8 @@ class Quote(models.Model):
         self.handling_fees = self.handling_fees or Decimal("0")
         self.document_handling_fee = self.document_handling_fee or Decimal("0")
         self.pvoc_fee = self.pvoc_fee or Decimal("0")
+        if self.cargo_type == "freight_cargo" and self.flow_type == "fcl" and self.document_version == "freight_v5":
+            self.document_handling_fee = Decimal("0")
         fee = (
             self.handling_fees
             if self.cargo_type == "air_cargo"
@@ -804,10 +825,6 @@ class Quote(models.Model):
         )
         fee = fee or 0
         pvoc_fee = 0 if self.cargo_type == "air_cargo" else (self.pvoc_fee or 0)
-        if self.flow_type == "fcl" and self.pk:
-            container_count = sum(line.quantity for line in self.container_lines.all())
-            if container_count:
-                pvoc_fee *= container_count
         quoted = None
         if self.cargo_type == "air_cargo":
             quantity = self.air_rate_quantity
@@ -824,9 +841,9 @@ class Quote(models.Model):
         elif self.flow_type == "fcl":
             freight_total = self.fcl_freight_total
             if freight_total is not None:
-                quoted = freight_total + fee + (self.fcl_pvoc_total or pvoc_fee)
+                quoted = freight_total + fee + self.fcl_pvoc_total
             elif self.rate_per_container is not None:
-                quoted = self.rate_per_container + fee + pvoc_fee
+                quoted = self.rate_per_container + fee + self.fcl_pvoc_total
 
         if quoted is not None:
             self.amount_quoted = quoted
@@ -845,15 +862,18 @@ class Quote(models.Model):
 
     @property
     def fcl_pvoc_total(self):
-        if not self.pk:
+        if self.document_version == "freight_v5":
             return Decimal("0")
-        return sum(
-            (
-                Decimal(line.quantity) * (line.pvoc_per_container or Decimal("0"))
-                for line in self.container_lines.all()
-            ),
+        pvoc_fee = self.pvoc_fee or Decimal("0")
+        if self.document_version == "freight_v4" or not self.pk:
+            return pvoc_fee
+        lines = list(self.container_lines.all())
+        line_pvoc = sum(
+            (Decimal(line.quantity) * (line.pvoc_per_container or Decimal("0"))
+             for line in lines),
             Decimal("0"),
         )
+        return line_pvoc or pvoc_fee * (sum(line.quantity for line in lines) or 1)
 
     @property
     def air_rate_quantity(self):
@@ -899,9 +919,10 @@ class QuoteContainerLine(models.Model):
 
     @property
     def total_amount(self):
-        return Decimal(self.quantity) * (
-            self.rate_per_container + (self.pvoc_per_container or Decimal("0"))
-        )
+        rate = self.rate_per_container
+        if self.quote.document_version not in {"freight_v4", "freight_v5"}:
+            rate += self.pvoc_per_container or Decimal("0")
+        return Decimal(self.quantity) * rate
 
     def __str__(self):
         return f"{self.quantity} x {self.get_container_size_display()}"
@@ -930,7 +951,7 @@ class PaymentTransaction(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=Payment.DOCUMENT_VERSION_CHOICES,
-        default="freight_v3",
+        default="freight_v5",
         editable=False,
     )
     verification_status = models.CharField(

@@ -245,6 +245,37 @@ OCEAN_NOTES = (
 )
 DOCUMENTATION_FEE_LABEL = "Documentation & Handling Fees"
 LCL_VOLUME_LABEL = "LCL Ocean Freight – Volume Based"
+FCL_ITEM_WIDTHS = (0.10, 0.20, 0.18, 0.30, 0.22)
+FINANCIAL_TOTAL_BACKGROUND = colors.HexColor("#E5EFF9")
+
+
+def _compact_fcl_totals_table(doc_width, amount_width, charges, totals):
+    """Keep shipment charges and totals together under the amount column."""
+    label_width = doc_width * 0.36
+    table = Table(
+        [["", label, f"{amount:,.2f}"] for label, amount in [*charges, *totals]],
+        colWidths=[doc_width - label_width - amount_width, label_width, amount_width],
+        hAlign="LEFT",
+    )
+    first_total = len(charges)
+    table.setStyle(TableStyle([
+        ("FONTNAME", (1, 0), (-1, -1), "Helvetica"),
+        ("FONTNAME", (1, first_total), (-1, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (1, 0), (-1, -1), 8.5),
+        ("ALIGN", (2, 0), (2, -1), "RIGHT"),
+        ("VALIGN", (1, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+        ("LINEABOVE", (1, first_total), (-1, first_total), 0.7, colors.HexColor("#C9D3DD")),
+        ("BACKGROUND", (1, -1), (-1, -1), FINANCIAL_TOTAL_BACKGROUND),
+        ("TEXTCOLOR", (1, -1), (-1, -1), colors.HexColor("#003366")),
+        ("FONTSIZE", (1, -1), (-1, -1), 9.5),
+        ("TOPPADDING", (1, -1), (-1, -1), 3),
+        ("BOTTOMPADDING", (1, -1), (-1, -1), 3),
+    ]))
+    return table
 
 
 def _freight_port_display(value, updated):
@@ -1507,8 +1538,7 @@ def loading_create(request):
                     if create_invoice and (loading.cargo_type == "air_cargo" or is_fcl):
                         payment = Payment.objects.create(
                             loading=loading,
-                            document_handling_fee=loading.handling_fees or 0,
-                            pvoc_fee=0,
+                            document_handling_fee=loading.handling_fees or 0 if loading.cargo_type == "air_cargo" else 0,
                             amount_charged=(
                                 loading.air_cargo_total
                                 if loading.cargo_type == "air_cargo"
@@ -1569,7 +1599,7 @@ def loading_update(request, pk):
     if request.method == "POST":
         form = LoadingForm(request.POST, instance=loading, uses_container_lines=True)
         container_formset = LoadingContainerFormSet(
-            request.POST, instance=loading, prefix="containers"
+            request.POST, instance=loading, prefix="containers",
         )
         form_valid = form.is_valid()
         is_fcl = (
@@ -1594,14 +1624,15 @@ def loading_update(request, pk):
                     loading.container_lines.all().delete()
                 loading.save()
                 if hasattr(loading, "payment"):
-                    loading.payment.save()
+                    payment = loading.payment
+                    payment.save()
             messages.success(request, "Loading updated successfully")
             log_audit("loading", "update", loading.id, str(loading), request.user)
             return redirect("loading_detail", pk=loading.id)
     else:
         form = LoadingForm(instance=loading, uses_container_lines=True)
         container_formset = LoadingContainerFormSet(
-            instance=loading, prefix="containers"
+            instance=loading, prefix="containers",
         )
     return render(
         request,
@@ -1753,7 +1784,8 @@ def payment_create(request, loading_id=None):
             if lcl_submitted and payment.loading.flow_type == "lcl" and payment.loading.cargo_type != "air_cargo":
                 payment.lcl_lines = _lcl_lines_from_formset(lcl_formset)
             payment.created_by = request.user
-            payment.save()
+            with transaction.atomic():
+                payment.save()
             messages.success(request, "Invoice created successfully")
             log_audit("payment", "create", payment.id, str(payment), request.user)
             return redirect("payment_detail", pk=payment.id)
@@ -1761,7 +1793,7 @@ def payment_create(request, loading_id=None):
         form = PaymentForm()
         lcl_formset = LCLLineFormSet(prefix="lcl")
         if loading_id:
-            form.fields["loading"].initial = loading_id
+            form = PaymentForm(initial={"loading": loading_id})
     return render(
         request,
         "logistics/payments/form.html",
@@ -1787,7 +1819,8 @@ def payment_update(request, pk):
             updated_payment = form.save(commit=False)
             if lcl_submitted and updated_payment.loading.flow_type == "lcl" and updated_payment.loading.cargo_type != "air_cargo":
                 updated_payment.lcl_lines = _lcl_lines_from_formset(lcl_formset)
-            updated_payment.save()
+            with transaction.atomic():
+                updated_payment.save()
             messages.success(request, "Invoice updated successfully")
             log_audit("payment", "update", payment.id, str(payment), request.user)
             return redirect("payment_detail", pk=payment.id)
@@ -2205,7 +2238,7 @@ def payment_invoice(request, pk):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if payment.document_version not in {"freight_v2", "freight_v3"}:
+    if payment.document_version not in {"freight_v2", "freight_v3", "freight_v4", "freight_v5"}:
         if payment.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -2218,7 +2251,7 @@ def payment_invoice(request, pk):
     loading = payment.loading
     client = loading.client
     is_air_cargo = getattr(loading, "cargo_type", None) == "air_cargo"
-    updated_terms = payment.document_version == "freight_v3"
+    updated_terms = payment.document_version in {"freight_v3", "freight_v4", "freight_v5"}
     updated_ocean_terms = updated_terms and not is_air_cargo
     document_fee_label = DOCUMENTATION_FEE_LABEL if updated_terms else "Document & Handling Fees"
 
@@ -2597,21 +2630,23 @@ def payment_invoice(request, pk):
         unit_label = loading.air_rate_unit_label
     else:
         freight_item_cell = table_cell(
-            "Ocean Freight Charges" if flow == "fcl" else
+            "Freight Charges (Incl. PVOC) - USD" if flow == "fcl" else
             _lcl_document_label(loading.lcl_freight_label, loading.lcl_unit, updated_terms)
         )
         unit_label = "Container" if flow == "fcl" else loading.lcl_invoice_unit
 
     is_fcl_invoice = flow == "fcl" and not is_air_cargo
+    compact_fcl = is_fcl_invoice and payment.document_version in {"freight_v4", "freight_v5"}
+    inclusive_freight = is_fcl_invoice and payment.document_version == "freight_v5"
     if is_fcl_invoice:
         items = [
             [
                 "ITEM NO.",
                 "CONTAINER NO",
                 "CONTAINER TYPE",
-                "RATE PER CONTAINER",
-                "PVOC",
-                "AMOUNT",
+                "Freight Charges (Incl. PVOC) - USD" if inclusive_freight else f"RATE PER CONTAINER\n({currency})" if compact_fcl else "RATE PER CONTAINER",
+                *([] if compact_fcl else ["PVOC"]),
+                f"AMOUNT\n({currency})" if compact_fcl else "AMOUNT",
             ]
         ]
         item_number = 1
@@ -2633,10 +2668,8 @@ def payment_invoice(request, pk):
                 else loading.get_container_size_display() or "—"
             )
             rate = line.rate_per_container if line else payment.rate_per_container
-            pvoc = (
-                (line.pvoc_per_container or Decimal("0"))
-                if line
-                else (payment.pvoc_fee or Decimal("0"))
+            pvoc = Decimal("0") if compact_fcl else (
+                (line.pvoc_per_container or Decimal("0")) if line else (payment.pvoc_fee or Decimal("0"))
             )
             for container_index in range(quantity):
                 container_number = (
@@ -2646,16 +2679,13 @@ def payment_invoice(request, pk):
                 )
                 items.append(
                     [
-                        table_cell(item_number),
+                        str(item_number) if compact_fcl else table_cell(item_number),
                         table_cell(container_number),
                         table_cell(container_type),
                         table_cell(
                             f"{rate:,.2f}" if rate is not None else "—", table_number
                         ),
-                        table_cell(
-                            f"{pvoc:,.2f}",
-                            table_number,
-                        ),
+                        *([] if compact_fcl else [table_cell(f"{pvoc:,.2f}", table_number)]),
                         table_cell(
                             (f"{rate + pvoc:,.2f}" if rate is not None else "—"),
                             table_number,
@@ -2710,7 +2740,8 @@ def payment_invoice(request, pk):
         pvoc_row_index = None
 
     item_col_widths = (
-        [
+        [doc.width * fraction for fraction in FCL_ITEM_WIDTHS]
+        if compact_fcl else [
             doc.width * 0.09,
             doc.width * 0.20,
             doc.width * 0.18,
@@ -2750,22 +2781,40 @@ def payment_invoice(request, pk):
     for row_index in (fee_row_index, pvoc_row_index):
         if row_index is not None:
             item_styles.append(("SPAN", (0, row_index), (3, row_index)))
+    if compact_fcl:
+        item_styles.extend([
+            ("ALIGN", (3, 0), (-1, 0), "RIGHT"),
+            ("TEXTCOLOR", (0, 0), (-1, 0), primary),
+        ])
     items_table.setStyle(TableStyle(item_styles))
 
     total_amount = payment.amount_charged
-    if is_fcl_invoice:
+    if compact_fcl:
+        charges = []
+        if pvoc_total > 0:
+            charges.append(("PVOC", pvoc_total))
+        if fee > 0:
+            charges.append((document_fee_label, fee))
+        if amount_due == total_amount:
+            totals = [(f"Total Amount Due ({currency})", amount_due)]
+        else:
+            totals = [
+                (f"Total ({currency})", total_amount),
+                (f"Amount Due ({currency})", amount_due),
+            ]
+        totals_table = _compact_fcl_totals_table(doc.width, item_col_widths[-1], charges, totals)
+    elif is_fcl_invoice:
         total_rows = []
+        total_label_column = len(item_col_widths) - 2
+        empty_cells = [""] * total_label_column
         if fee and fee > 0:
             fee_cell = table_cell(document_fee_label, table_number) if updated_terms else document_fee_label
-            total_rows.append(["", "", "", "", fee_cell, f"{fee:,.2f}"])
+            total_rows.append([*empty_cells, fee_cell, f"{fee:,.2f}"])
         total_rows.extend(
             [
-                ["", "", "", "", "Total", f"{total_amount:,.2f}"],
+                [*empty_cells, "Total", f"{total_amount:,.2f}"],
                 [
-                    "",
-                    "",
-                    "",
-                    "",
+                    *empty_cells,
                     f"Amount Due ({currency})",
                     f"{amount_due:,.2f}",
                 ],
@@ -2777,7 +2826,6 @@ def payment_invoice(request, pk):
             hAlign="LEFT",
             cornerRadii=(3, 3, 3, 3),
         )
-        total_label_column = 4
     else:
         totals_table = Table(
             [
@@ -2789,23 +2837,19 @@ def payment_invoice(request, pk):
             cornerRadii=(3, 3, 3, 3),
         )
         total_label_column = 3
-    totals_table.setStyle(
-        TableStyle(
-            [
-                (
-                    "FONTNAME",
-                    (total_label_column, 0),
-                    (total_label_column, -1),
-                    "Helvetica-Bold",
-                ),
-                ("ALIGN", (total_label_column, 0), (-1, -1), "RIGHT"),
-                ("LINEABOVE", (total_label_column, 0), (-1, 0), 0.7, colors.black),
-                ("LINEBELOW", (total_label_column, -1), (-1, -1), 0.7, colors.black),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]
+    if not compact_fcl:
+        totals_table.setStyle(
+            TableStyle(
+                [
+                    ("FONTNAME", (total_label_column, 0), (total_label_column, -1), "Helvetica-Bold"),
+                    ("ALIGN", (total_label_column, 0), (-1, -1), "RIGHT"),
+                    ("LINEABOVE", (total_label_column, 0), (-1, 0), 0.7, colors.black),
+                    ("LINEBELOW", (total_label_column, -1), (-1, -1), 0.7, colors.black),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
         )
-    )
 
     payment_information = Paragraph(
         "<font color='#003366'><b>UGX Account:</b></font><br/>"
@@ -2901,9 +2945,9 @@ def payment_invoice(request, pk):
     story.extend(
         [
             items_table,
-            Spacer(1, 6),
+            Spacer(1, 2 if compact_fcl else 6),
             totals_table,
-            Spacer(1, 10),
+            Spacer(1, 6 if compact_fcl else 10),
             payment_and_terms_table,
         ]
     )
@@ -3003,7 +3047,7 @@ def payment_receipt(request, transaction_id):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if transaction.document_version not in {"freight_v2", "freight_v3"}:
+    if transaction.document_version not in {"freight_v2", "freight_v3", "freight_v4", "freight_v5"}:
         if transaction.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -3013,7 +3057,7 @@ def payment_receipt(request, transaction_id):
     preview_param = (request.GET.get("preview") or "").strip().lower()
     preview = preview_param in {"1", "true", "yes", "y"}
     payment = transaction.payment
-    updated_terms = transaction.document_version == "freight_v3"
+    updated_terms = transaction.document_version in {"freight_v3", "freight_v4", "freight_v5"}
     document_fee_label = DOCUMENTATION_FEE_LABEL if updated_terms else "Document & Handling Fees"
     if getattr(transaction, "is_voided", False):
         messages.error(request, "This receipt has been voided.")
@@ -3175,6 +3219,8 @@ def payment_receipt(request, transaction_id):
     )
 
     flow = getattr(loading, "flow_type", None)
+    compact_fcl = flow == "fcl" and not is_air_cargo and transaction.document_version in {"freight_v4", "freight_v5"}
+    inclusive_freight = compact_fcl and payment.document_version == "freight_v5"
     fee = (
         loading.handling_fees if is_air_cargo else payment.document_handling_fee
     ) or Decimal("0")
@@ -3201,16 +3247,15 @@ def payment_receipt(request, transaction_id):
                     )
                     invoice_charge_rows.append(
                         (
-                            f"Ocean Freight - {container_number} ({line.get_container_size_display()})",
-                            line.rate_per_container
-                            + (line.pvoc_per_container or Decimal("0")),
+                            f"Freight Charges (Incl. PVOC) - USD - {container_number} ({line.get_container_size_display()})" if inclusive_freight else f"Ocean Freight - {container_number} ({line.get_container_size_display()})",
+                            line.rate_per_container + (Decimal("0") if compact_fcl else line.pvoc_per_container or Decimal("0")),
                         )
                     )
         elif payment.rate_per_container is not None:
             invoice_charge_rows.append(
                 (
-                    "Ocean Freight Charges",
-                    payment.rate_per_container + (payment.pvoc_fee or Decimal("0")),
+                    "Freight Charges (Incl. PVOC) - USD" if inclusive_freight else "Ocean Freight Charges",
+                    payment.rate_per_container + (Decimal("0") if compact_fcl else payment.pvoc_fee or Decimal("0")),
                 )
             )
     elif flow == "lcl" and payment.lcl_lines:
@@ -3233,7 +3278,7 @@ def payment_receipt(request, transaction_id):
                 fee,
             )
         )
-    if not is_air_cargo and flow != "fcl":
+    if not is_air_cargo and (flow != "fcl" or compact_fcl):
         pvoc_total = payment.pvoc_total
         if pvoc_total > 0:
             invoice_charge_rows.append(("PVOC", pvoc_total))
@@ -3265,7 +3310,8 @@ def payment_receipt(request, transaction_id):
                 ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#D5DEE6")),
                 ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor("#D5DEE6")),
                 ("LINEABOVE", (0, -1), (-1, -1), 0.6, colors.HexColor("#D5DEE6")),
-                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("BACKGROUND", (0, -1), (-1, -1), FINANCIAL_TOTAL_BACKGROUND if compact_fcl else colors.HexColor("#F8FAFC")),
+                ("TEXTCOLOR", (0, -1), (-1, -1), primary if compact_fcl else colors.black),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
@@ -3285,7 +3331,7 @@ def payment_receipt(request, transaction_id):
         summary_rows.append(["Change", f"{-balance_after:,.2f}"])
     summary_table = Table(
         summary_rows,
-        colWidths=[doc.width * 0.65, doc.width * 0.35],
+        colWidths=[doc.width * 0.68, doc.width * 0.32] if compact_fcl else [doc.width * 0.65, doc.width * 0.35],
         hAlign="LEFT",
     )
     summary_table.setStyle(
@@ -3309,6 +3355,12 @@ def payment_receipt(request, transaction_id):
             ]
         )
     )
+    if compact_fcl:
+        summary_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 3), (-1, 3), FINANCIAL_TOTAL_BACKGROUND),
+            ("TEXTCOLOR", (0, 3), (-1, 3), primary),
+            ("FONTNAME", (0, 3), (-1, 3), "Helvetica-Bold"),
+        ]))
 
     verification_note = "Verified"
     if transaction.verified_by:
@@ -3630,7 +3682,7 @@ def quote_pdf(request, quote_id):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if quote.document_version not in {"freight_v2", "freight_v3"}:
+    if quote.document_version not in {"freight_v2", "freight_v3", "freight_v4", "freight_v5"}:
         if quote.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -3641,7 +3693,7 @@ def quote_pdf(request, quote_id):
     client_id = getattr(client, "client_id", None) or "NOCLIENT"
     preview = request.GET.get("preview") == "1"
     quote_no = _quote_number(quote)
-    updated_terms = quote.document_version == "freight_v3"
+    updated_terms = quote.document_version in {"freight_v3", "freight_v4", "freight_v5"}
     updated_ocean_terms = updated_terms and quote.cargo_type != "air_cargo"
 
     primary = colors.HexColor("#003366")
@@ -3940,18 +3992,27 @@ def quote_pdf(request, quote_id):
     freight_item = Paragraph("<br/>".join(description_lines), normal)
 
     is_fcl_quote = quote.flow_type == "fcl" and not is_air_cargo
+    compact_fcl = is_fcl_quote and quote.document_version in {"freight_v4", "freight_v5"}
+    inclusive_freight = is_fcl_quote and quote.document_version == "freight_v5"
+    currency = quote.currency or "USD"
     if is_fcl_quote:
         items = [
             [
                 "ITEM NO.",
                 "CONTAINER NO",
                 "CONTAINER TYPE",
-                "RATE PER CONTAINER",
-                "PVOC",
-                "AMOUNT",
+                "Freight Charges (Incl. PVOC) - USD" if inclusive_freight else f"RATE PER CONTAINER\n({currency})" if compact_fcl else "RATE PER CONTAINER",
+                *([] if compact_fcl else ["PVOC"]),
+                f"AMOUNT\n({currency})" if compact_fcl else "AMOUNT",
             ]
         ]
         item_number = 1
+        if compact_fcl and not container_lines and quote.rate_per_container is not None:
+            items.append([
+                "1", quote.container_number or "TBC", quote.get_container_size_display(),
+                f"{quote.rate_per_container:,.2f}",
+                f"{quote.rate_per_container:,.2f}",
+            ])
         for line in container_lines:
             container_numbers = [
                 number.strip()
@@ -3964,18 +4025,16 @@ def quote_pdf(request, quote_id):
                     if container_index < len(container_numbers)
                     else "—"
                 )
+                rate = line.rate_per_container
+                amount = rate + (Decimal("0") if compact_fcl else line.pvoc_per_container or Decimal("0"))
                 items.append(
                     [
                         str(item_number),
                         container_number,
                         line.get_container_size_display(),
-                        _fmt_number(line.rate_per_container, decimals=2),
-                        _fmt_number(line.pvoc_per_container, decimals=2),
-                        _fmt_number(
-                            line.rate_per_container
-                            + (line.pvoc_per_container or Decimal("0")),
-                            decimals=2,
-                        ),
+                        f"{rate:,.2f}" if compact_fcl else _fmt_number(rate, decimals=2),
+                        *([] if compact_fcl else [_fmt_number(line.pvoc_per_container, decimals=2)]),
+                        f"{amount:,.2f}" if compact_fcl else _fmt_number(amount, decimals=2),
                     ]
                 )
                 item_number += 1
@@ -4000,7 +4059,8 @@ def quote_pdf(request, quote_id):
             items.append([str(index), detail, qty, unit, rate, amount])
 
     quote_item_col_widths = (
-        [
+        [doc.width * fraction for fraction in FCL_ITEM_WIDTHS]
+        if compact_fcl else [
             doc.width * 0.09,
             doc.width * 0.20,
             doc.width * 0.18,
@@ -4041,19 +4101,35 @@ def quote_pdf(request, quote_id):
     ]
     if fee and fee > 0 and not is_fcl_quote:
         quote_item_styles.append(("SPAN", (1, len(items) - 1), (4, len(items) - 1)))
+    if compact_fcl:
+        quote_item_styles.extend([
+            ("ALIGN", (3, 0), (-1, 0), "RIGHT"),
+            ("TEXTCOLOR", (0, 0), (-1, 0), primary),
+        ])
     items_table.setStyle(TableStyle(quote_item_styles))
 
-    if is_fcl_quote:
+    if compact_fcl:
+        charges = []
+        if quote.fcl_pvoc_total > 0:
+            charges.append(("PVOC", quote.fcl_pvoc_total))
+        if fee > 0:
+            charges.append((DOCUMENTATION_FEE_LABEL, fee))
+        totals = [(f"Grand Total ({quote.currency or 'USD'})", quote.amount_quoted)]
+        totals_table = _compact_fcl_totals_table(doc.width, quote_item_col_widths[-1], charges, totals)
+    elif is_fcl_quote:
         total_rows = []
+        label_column = len(quote_item_col_widths) - 2
+        amount_column = label_column + 1
+        empty_cells = [""] * label_column
         if updated_terms and fee > 0:
             fee_style = normal.clone("QuoteFee")
             fee_style.alignment = TA_RIGHT
             total_rows.append([
-                "", "", "", "", Paragraph(escape(DOCUMENTATION_FEE_LABEL), fee_style),
+                *empty_cells, Paragraph(escape(DOCUMENTATION_FEE_LABEL), fee_style),
                 _fmt_number(fee, decimals=2),
             ])
         total_rows.append([
-            "", "", "", "", f"Grand Total ({quote.currency or 'USD'})",
+            *empty_cells, f"Grand Total ({quote.currency or 'USD'})",
             _fmt_number(quote.amount_quoted, decimals=2),
         ])
         totals_table = Table(
@@ -4065,18 +4141,18 @@ def quote_pdf(request, quote_id):
         totals_table.setStyle(
             TableStyle(
                 [
-                    ("FONTNAME", (4, -1), (5, -1), "Helvetica-Bold"),
-                    ("FONTSIZE", (4, 0), (5, -1), 8),
-                    ("ALIGN", (4, 0), (5, -1), "RIGHT"),
-                    ("LINEABOVE", (4, 0), (5, 0), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBELOW", (4, -1), (5, -1), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBEFORE", (4, 0), (4, -1), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBEFORE", (5, 0), (5, -1), 0.7, colors.HexColor("#D9E1E8")),
-                    ("LINEAFTER", (5, 0), (5, -1), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LEFTPADDING", (4, 0), (5, -1), 4),
-                    ("RIGHTPADDING", (4, 0), (5, -1), 6),
-                    ("TOPPADDING", (4, 0), (5, -1), 5),
-                    ("BOTTOMPADDING", (4, 0), (5, -1), 5),
+                    ("FONTNAME", (label_column, -1), (amount_column, -1), "Helvetica-Bold"),
+                    ("FONTSIZE", (label_column, 0), (amount_column, -1), 8),
+                    ("ALIGN", (label_column, 0), (amount_column, -1), "RIGHT"),
+                    ("LINEABOVE", (label_column, 0), (amount_column, 0), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LINEBELOW", (label_column, -1), (amount_column, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LINEBEFORE", (label_column, 0), (label_column, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LINEBEFORE", (amount_column, 0), (amount_column, -1), 0.7, colors.HexColor("#D9E1E8")),
+                    ("LINEAFTER", (amount_column, 0), (amount_column, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LEFTPADDING", (label_column, 0), (amount_column, -1), 4),
+                    ("RIGHTPADDING", (label_column, 0), (amount_column, -1), 6),
+                    ("TOPPADDING", (label_column, 0), (amount_column, -1), 5),
+                    ("BOTTOMPADDING", (label_column, 0), (amount_column, -1), 5),
                 ]
             )
         )
@@ -4141,9 +4217,9 @@ def quote_pdf(request, quote_id):
     story.extend(
         [
             items_table,
-            Spacer(1, 0 if is_fcl_quote else 6),
+            Spacer(1, 2 if compact_fcl else 0 if is_fcl_quote else 6),
             totals_table,
-            Spacer(1, 10),
+            Spacer(1, 6 if compact_fcl else 10),
             *notes,
         ]
     )
@@ -4170,7 +4246,7 @@ def quote_update(request, quote_id):
     if request.method == "POST":
         form = QuoteForm(request.POST, instance=quote)
         container_formset = QuoteContainerFormSet(
-            request.POST, instance=quote, prefix="containers"
+            request.POST, instance=quote, prefix="containers",
         )
         lcl_formset = LCLLineFormSet(request.POST, prefix="lcl")
         lcl_submitted = "lcl-TOTAL_FORMS" in request.POST
@@ -4201,7 +4277,9 @@ def quote_update(request, quote_id):
             return redirect("quote_detail", quote_id=quote.id)
     else:
         form = QuoteForm(instance=quote)
-        container_formset = QuoteContainerFormSet(instance=quote, prefix="containers")
+        container_formset = QuoteContainerFormSet(
+            instance=quote, prefix="containers",
+        )
         lcl_formset = LCLLineFormSet(initial=quote.lcl_lines, prefix="lcl")
     return render(
         request,
@@ -4258,14 +4336,39 @@ def quote_convert_to_invoice(request, quote_id):
         form = QuoteInvoiceConversionForm(
             request.POST, quote=quote, uses_container_lines=True
         )
-        container_formset = InvoiceContainerFormSet(request.POST, prefix="containers")
+        container_formset = InvoiceContainerFormSet(
+            request.POST, prefix="containers",
+        )
         form_valid = form.is_valid()
         is_fcl = quote.cargo_type == "freight_cargo" and quote.flow_type == "fcl"
         containers_valid = not is_fcl or container_formset.is_valid()
         if form_valid and containers_valid:
             details = form.cleaned_data
+            preserve_legacy_fcl = is_fcl and quote.document_version != "freight_v5"
             container_rows = _active_container_rows(container_formset) if is_fcl else []
             if is_fcl:
+                if preserve_legacy_fcl:
+                    original_rows = list(quote.container_lines.values(
+                        "quantity", "container_size", "rate_per_container",
+                        "pvoc_per_container", "container_numbers",
+                    ))
+                    if not original_rows and quote.rate_per_container is not None:
+                        original_rows = [{
+                            "quantity": 1, "container_size": quote.container_size or "",
+                            "rate_per_container": quote.rate_per_container,
+                            "pvoc_per_container": 0, "container_numbers": quote.container_number or "",
+                        }]
+                    if original_rows:
+                        container_rows = [
+                            {
+                                **row,
+                                "container_numbers": (
+                                    container_rows[index].get("container_numbers") or row["container_numbers"]
+                                    if index < len(container_rows) else row["container_numbers"]
+                                ),
+                            }
+                            for index, row in enumerate(original_rows)
+                        ]
                 _set_legacy_container_fields(quote, container_rows)
                 container_number = quote.container_number
             else:
@@ -4301,7 +4404,8 @@ def quote_convert_to_invoice(request, quote_id):
                 if not is_fcl:
                     quote.rate_per_container = details.get("rate_per_container")
                 quote.document_handling_fee = details.get("document_handling_fee") or 0
-                quote.pvoc_fee = details.get("pvoc_fee") or 0
+                if not is_fcl:
+                    quote.pvoc_fee = details.get("pvoc_fee") or 0
 
                 if quote.cargo_type == "air_cargo":
                     quote.origin = (details.get("origin") or "").strip()
@@ -4319,7 +4423,7 @@ def quote_convert_to_invoice(request, quote_id):
                     quote.flight_date = None
                     quote.estimated_arrival = None
                     quote.commodity = ""
-                if is_fcl:
+                if is_fcl and not preserve_legacy_fcl:
                     quote.container_lines.all().delete()
                     QuoteContainerLine.objects.bulk_create(
                         [
@@ -4328,7 +4432,6 @@ def quote_convert_to_invoice(request, quote_id):
                                 quantity=row["quantity"],
                                 container_size=row["container_size"],
                                 rate_per_container=row["rate_per_container"],
-                                pvoc_per_container=row.get("pvoc_per_container") or 0,
                                 container_numbers=row.get("container_numbers") or "",
                                 line_total=Decimal(row["quantity"])
                                 * row["rate_per_container"],
@@ -4336,7 +4439,8 @@ def quote_convert_to_invoice(request, quote_id):
                             for row in container_rows
                         ]
                     )
-                quote.save()
+                if not preserve_legacy_fcl:
+                    quote.save()
 
                 loading_values = {
                     "flow_type": quote.flow_type,
@@ -4348,6 +4452,11 @@ def quote_convert_to_invoice(request, quote_id):
                     "ctns": quote.ctns,
                     "weight": quote.cbm,
                     "lcl_unit": quote.lcl_unit,
+                    "fcl_freight_includes_pvoc": not preserve_legacy_fcl,
+                    "fcl_pvoc_fee": (
+                        quote.pvoc_fee if is_fcl and quote.document_version == "freight_v4"
+                        else None if preserve_legacy_fcl else 0
+                    ),
                     "gross_weight": (
                         quote.gross_weight if quote.cargo_type == "air_cargo" else None
                     ),
@@ -4419,7 +4528,8 @@ def quote_convert_to_invoice(request, quote_id):
                     lcl_lines=quote.lcl_lines if quote.flow_type == "lcl" and quote.cargo_type != "air_cargo" else [],
                     rate_per_container=quote.rate_per_container,
                     document_handling_fee=quote.document_handling_fee,
-                    pvoc_fee=quote.pvoc_fee,
+                    pvoc_fee=0 if is_fcl and not preserve_legacy_fcl else quote.pvoc_fee,
+                    document_version=quote.document_version if preserve_legacy_fcl else "freight_v5",
                     amount_charged=0,
                     amount_paid=0,
                     balance=0,
@@ -4446,7 +4556,6 @@ def quote_convert_to_invoice(request, quote_id):
                 "quantity",
                 "container_size",
                 "rate_per_container",
-                "pvoc_per_container",
                 "container_numbers",
             )
         )
@@ -4456,12 +4565,11 @@ def quote_convert_to_invoice(request, quote_id):
                     "quantity": 1,
                     "container_size": quote.container_size or "",
                     "rate_per_container": quote.rate_per_container,
-                    "pvoc_per_container": quote.pvoc_fee or 0,
                     "container_numbers": quote.container_number or "",
                 }
             ]
         container_formset = InvoiceContainerFormSet(
-            initial=initial_rows, prefix="containers"
+            initial=initial_rows, prefix="containers",
         )
 
     return render(
@@ -5128,7 +5236,7 @@ def export_payments_csv(request):
             "Flow Type",
             "Client",
             "LCL Freight Items / Rate",
-            "Rate per Container",
+            "Freight Charges (Incl. PVOC) - USD",
             "Amount Charged",
             "Amount Paid",
             "Balance",
@@ -5171,7 +5279,7 @@ def export_payments_pdf(request):
         "Flow Type",
         "Client",
         "LCL Freight Items / Rate",
-        "Rate per Container",
+        "Freight Charges (Incl. PVOC) - USD",
         "Amount Charged",
         "Amount Paid",
         "Balance",
@@ -5452,7 +5560,7 @@ def export_quotes_csv(request):
             "Loading Date",
             "LCL Measurement",
             "LCL Freight Items / Rate",
-            "Rate per Container",
+            "Freight Charges (Incl. PVOC) - USD",
             "Doc & Handling Fee",
             "Amount Quoted",
             "Created At",
@@ -5505,7 +5613,7 @@ def export_quotes_pdf(request):
         "Loading Date",
         "LCL Measurement",
         "LCL Freight Items / Rate",
-        "Rate per Container",
+        "Freight Charges (Incl. PVOC) - USD",
         "Doc & Handling Fee",
         "Amount Quoted",
         "Created At",
