@@ -235,6 +235,47 @@ def _display(value, fallback="—"):
     return value
 
 
+OCEAN_PAYMENT_TERMS = "100% payment before container departure from Mombasa."
+OCEAN_NOTES = (
+    "Freight charges are due upon arrival at Mombasa Port.",
+    "Pay only to designated company bank accounts, quoting the invoice number.",
+    "UGX payments are subject to Roshe Logistics’ communicated exchange rate.",
+    "A one-time 5% surcharge applies to overdue balances, as agreed.",
+    "No cargo release before full payment.",
+)
+DOCUMENTATION_FEE_LABEL = "Documentation & Handling Fees"
+LCL_VOLUME_LABEL = "LCL Ocean Freight – Volume Based"
+
+
+def _freight_port_display(value, updated):
+    if updated and re.fullmatch(
+        r"nan?sha(?:\s+port)?(?:[ ,]+china)?", (value or "").strip(), re.IGNORECASE
+    ):
+        return "Nansha Port, China"
+    return _display(value)
+
+
+def _freight_route_rows(document, updated):
+    destination = document.port_of_discharge
+    if updated:
+        destination = document.final_destination or destination or document.destination
+    return [
+        ["Port of Loading (POL)", "Final Destination"] if updated else ["POL", "Destination"],
+        [_freight_port_display(document.port_of_loading, updated), _display(destination)],
+    ]
+
+
+def _ocean_payment_terms(value):
+    terms = (value or "").strip()
+    if terms.casefold() in {"", "100% before delivery", "100% before shipment"}:
+        return OCEAN_PAYMENT_TERMS
+    return terms
+
+
+def _lcl_document_label(label, unit, updated):
+    return LCL_VOLUME_LABEL if updated and unit == "cbm" else label
+
+
 def _cargo_unit_label(obj):
     try:
         return obj.get_cargo_unit_display() or "KGS"
@@ -2164,7 +2205,7 @@ def payment_invoice(request, pk):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if payment.document_version != "freight_v2":
+    if payment.document_version not in {"freight_v2", "freight_v3"}:
         if payment.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -2177,6 +2218,9 @@ def payment_invoice(request, pk):
     loading = payment.loading
     client = loading.client
     is_air_cargo = getattr(loading, "cargo_type", None) == "air_cargo"
+    updated_terms = payment.document_version == "freight_v3"
+    updated_ocean_terms = updated_terms and not is_air_cargo
+    document_fee_label = DOCUMENTATION_FEE_LABEL if updated_terms else "Document & Handling Fees"
 
     issue_date = payment.created_at if payment.created_at else timezone.now()
     due_date = issue_date + timedelta(days=7)
@@ -2303,11 +2347,16 @@ def payment_invoice(request, pk):
         bill_to_lines.append(client.address)
     bill_to = Paragraph("<br/>".join(bill_to_lines), normal)
 
+    payment_due = due_date.strftime("%Y-%m-%d")
+    payment_terms = loading.payment_terms or "100% Before Delivery"
+    if updated_ocean_terms:
+        payment_due = "Upon arrival at Mombasa Port"
+        payment_terms = escape(_ocean_payment_terms(loading.payment_terms))
     invoice_meta_lines = [
         f"<b>{'Air Cargo Invoice No' if is_air_cargo else 'Ocean Freight Invoice No'}:</b> {payment.invoice_number}",
         f"<b>Invoice Date:</b> {issue_date.strftime('%Y-%m-%d')}",
-        f"<b>Payment Due:</b> {due_date.strftime('%Y-%m-%d')}",
-        f"<b>Payment Terms:</b> {loading.payment_terms or '100% Before Delivery'}",
+        f"<b>Payment Due:</b> {payment_due}",
+        f"<b>Payment Terms:</b> {payment_terms}",
         f"<b>Currency:</b> {currency}",
         f"<b>Amount Due ({currency}):</b> {amount_due:,.2f}",
     ]
@@ -2337,7 +2386,7 @@ def payment_invoice(request, pk):
             [
                 "Origin",
                 _display(loading.origin),
-                "Destination",
+                "Final Destination" if updated_terms else "Destination",
                 _display(loading.destination),
             ],
             [
@@ -2436,17 +2485,25 @@ def payment_invoice(request, pk):
             ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
         ]
     )
+    card_height = 110
+    if updated_ocean_terms:
+        card_content_width = doc.width * 0.47 - 16
+        card_height = max(
+            card_height,
+            bill_to.wrap(card_content_width, 1000)[1] + 14,
+            invoice_meta.wrap(card_content_width, 1000)[1] + 14,
+        )
     bill_to_card = Table(
         [[bill_to]],
         colWidths=[doc.width * 0.47],
-        rowHeights=[110],
+        rowHeights=[card_height],
         cornerRadii=(6, 6, 6, 6),
     )
     bill_to_card.setStyle(card_style)
     invoice_meta_card = Table(
         [[invoice_meta]],
         colWidths=[doc.width * 0.47],
-        rowHeights=[110],
+        rowHeights=[card_height],
         cornerRadii=(6, 6, 6, 6),
     )
     invoice_meta_card.setStyle(card_style)
@@ -2470,13 +2527,7 @@ def payment_invoice(request, pk):
     freight_route_table = None
     if not is_air_cargo:
         freight_route_table = Table(
-            [
-                ["POL", "Destination"],
-                [
-                    _display(loading.port_of_loading),
-                    _display(loading.port_of_discharge),
-                ],
-            ],
+            _freight_route_rows(loading, updated_terms),
             colWidths=[doc.width * 0.5, doc.width * 0.5],
             hAlign="LEFT",
             cornerRadii=(3, 3, 3, 3),
@@ -2545,7 +2596,10 @@ def payment_invoice(request, pk):
         freight_item_cell = table_markup("<b>Air Cargo Freight Charges</b>")
         unit_label = loading.air_rate_unit_label
     else:
-        freight_item_cell = table_cell("Ocean Freight Charges" if flow == "fcl" else loading.lcl_freight_label)
+        freight_item_cell = table_cell(
+            "Ocean Freight Charges" if flow == "fcl" else
+            _lcl_document_label(loading.lcl_freight_label, loading.lcl_unit, updated_terms)
+        )
         unit_label = "Container" if flow == "fcl" else loading.lcl_invoice_unit
 
     is_fcl_invoice = flow == "fcl" and not is_air_cargo
@@ -2614,7 +2668,7 @@ def payment_invoice(request, pk):
         if flow == "lcl" and payment.lcl_lines:
             for row in payment.lcl_charge_rows:
                 items.append([
-                    table_cell(f'{row["label"]}: {row["description"]}'),
+                    table_cell(f'{_lcl_document_label(row["label"], row["source_unit"], updated_terms)}: {row["description"]}'),
                     table_cell(f'{row["quantity"]:,.2f}', table_number),
                     table_cell(row["unit"]),
                     table_cell(f'{row["rate"]:,.2f}', table_number),
@@ -2630,7 +2684,7 @@ def payment_invoice(request, pk):
         items.append(
             [
                 table_cell(
-                    "Handling Fees" if is_air_cargo else "Document & Handling Fees"
+                    "Handling Fees" if is_air_cargo else document_fee_label
                 ),
                 "",
                 "",
@@ -2702,9 +2756,8 @@ def payment_invoice(request, pk):
     if is_fcl_invoice:
         total_rows = []
         if fee and fee > 0:
-            total_rows.append(
-                ["", "", "", "", "Document & Handling Fees", f"{fee:,.2f}"]
-            )
+            fee_cell = table_cell(document_fee_label, table_number) if updated_terms else document_fee_label
+            total_rows.append(["", "", "", "", fee_cell, f"{fee:,.2f}"])
         total_rows.extend(
             [
                 ["", "", "", "", "Total", f"{total_amount:,.2f}"],
@@ -2765,17 +2818,22 @@ def payment_invoice(request, pk):
         "<b>Account Number:</b> 1042202234713",
         small,
     )
+    if updated_ocean_terms:
+        invoice_note_lines = [f"{index}. {escape(note)}" for index, note in enumerate(OCEAN_NOTES, 1)]
+    else:
+        invoice_note_lines = [
+            "&bull; Payment is due by the stated due date.",
+            "&bull; Quote the invoice number when making payment.",
+            "&bull; Cargo released upon full payment." if updated_terms else "&bull; Services will be delivered according to the agreed project terms.",
+            "&bull; Additional work outside the agreed scope will be quoted separately.",
+            "&bull; Retain this invoice as proof of transaction.",
+        ]
+    if flow == "lcl" and (loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)):
+        invoice_note_lines.append("&bull; Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).")
+    elif not updated_ocean_terms:
+        invoice_note_lines.append("")
     invoice_terms = Paragraph(
-        "<br/>".join(
-            [
-                "&bull; Payment is due by the stated due date.",
-                "&bull; Quote the invoice number when making payment.",
-                "&bull; Services will be delivered according to the agreed project terms.",
-                "&bull; Additional work outside the agreed scope will be quoted separately.",
-                "&bull; Retain this invoice as proof of transaction.",
-                "&bull; Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg)." if flow == "lcl" and (loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)) else "",
-            ]
-        ),
+        "<br/>".join(invoice_note_lines),
         small,
     )
     payment_and_terms_table = Table(
@@ -2945,7 +3003,7 @@ def payment_receipt(request, transaction_id):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if transaction.document_version != "freight_v2":
+    if transaction.document_version not in {"freight_v2", "freight_v3"}:
         if transaction.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -2955,6 +3013,8 @@ def payment_receipt(request, transaction_id):
     preview_param = (request.GET.get("preview") or "").strip().lower()
     preview = preview_param in {"1", "true", "yes", "y"}
     payment = transaction.payment
+    updated_terms = transaction.document_version == "freight_v3"
+    document_fee_label = DOCUMENTATION_FEE_LABEL if updated_terms else "Document & Handling Fees"
     if getattr(transaction, "is_voided", False):
         messages.error(request, "This receipt has been voided.")
         return redirect("payment_detail", pk=payment.pk)
@@ -3154,16 +3214,22 @@ def payment_receipt(request, transaction_id):
                 )
             )
     elif flow == "lcl" and payment.lcl_lines:
-        invoice_charge_rows.extend((f'{row["label"]}: {row["description"]}', row["freight"]) for row in payment.lcl_charge_rows)
+        invoice_charge_rows.extend(
+            (f'{_lcl_document_label(row["label"], row["source_unit"], updated_terms)}: {row["description"]}', row["freight"])
+            for row in payment.lcl_charge_rows
+        )
     elif loading.weight is not None and payment.rate_per_cbm is not None:
         invoice_charge_rows.append(
-            (loading.lcl_freight_label, loading.lcl_billable_quantity * payment.rate_per_cbm)
+            (
+                _lcl_document_label(loading.lcl_freight_label, loading.lcl_unit, updated_terms),
+                loading.lcl_billable_quantity * payment.rate_per_cbm,
+            )
         )
 
     if fee > 0:
         invoice_charge_rows.append(
             (
-                "Handling Fees" if is_air_cargo else "Document & Handling Fees",
+                "Handling Fees" if is_air_cargo else document_fee_label,
                 fee,
             )
         )
@@ -3564,7 +3630,7 @@ def quote_pdf(request, quote_id):
     )
 
     # Route legacy/current documents to frozen renderers; new documents use current code.
-    if quote.document_version != "freight_v2":
+    if quote.document_version not in {"freight_v2", "freight_v3"}:
         if quote.document_version == "legacy":
             from . import legacy_pdf_renderers as _renderer
         else:
@@ -3575,6 +3641,8 @@ def quote_pdf(request, quote_id):
     client_id = getattr(client, "client_id", None) or "NOCLIENT"
     preview = request.GET.get("preview") == "1"
     quote_no = _quote_number(quote)
+    updated_terms = quote.document_version == "freight_v3"
+    updated_ocean_terms = updated_terms and quote.cargo_type != "air_cargo"
 
     primary = colors.HexColor("#003366")
     accent = colors.HexColor("#f2cb3f")
@@ -3688,12 +3756,15 @@ def quote_pdf(request, quote_id):
         bill_to_lines.append(client.address)
     bill_to = Paragraph("<br/>".join(bill_to_lines), normal)
 
+    payment_terms = quote.payment_terms or "100% Before Shipment"
+    if updated_ocean_terms:
+        payment_terms = escape(_ocean_payment_terms(quote.payment_terms))
     meta_lines = [
         f"<b>Quotation No:</b> {quote_no}",
         f"<b>Status:</b> {quote.get_status_display()}",
         f"<b>Date:</b> {_fmt_dt(quote.created_at) or '—'}",
         f"<b>Cargo Type:</b> {quote.get_cargo_type_display()}",
-        f"<b>Payment Terms:</b> {quote.payment_terms or '100% Before Shipment'}",
+        f"<b>Payment Terms:</b> {payment_terms}",
         f"<b>Currency:</b> {quote.currency or 'USD'}",
     ]
     meta = Paragraph("<br/>".join(meta_lines), normal)
@@ -3724,7 +3795,7 @@ def quote_pdf(request, quote_id):
             [
                 "Origin",
                 _display(quote.origin),
-                "Destination",
+                "Final Destination" if updated_terms else "Destination",
                 _display(quote.destination),
             ],
             [
@@ -3773,11 +3844,7 @@ def quote_pdf(request, quote_id):
         )
         shipment_rows = [
             [freight_heading, ""],
-            ["POL", "Destination"],
-            [
-                _display(quote.port_of_loading),
-                _display(quote.port_of_discharge),
-            ],
+            *_freight_route_rows(quote, updated_terms),
         ] + (
             [["No. Of Packages", _display(quote.no_of_packages)]]
             if quote.flow_type == "lcl"
@@ -3859,7 +3926,12 @@ def quote_pdf(request, quote_id):
         _fmt_number(freight_amount, decimals=2) if freight_amount is not None else "—"
     )
     route = f"{quote.origin or '—'} to {quote.destination or '—'}"
-    charge_label = "AIR CARGO" if is_air_cargo else (quote.lcl_freight_label if quote.flow_type == "lcl" else "FREIGHT CHARGE")
+    if is_air_cargo:
+        charge_label = "AIR CARGO"
+    elif quote.flow_type == "lcl":
+        charge_label = _lcl_document_label(quote.lcl_freight_label, quote.lcl_unit, updated_terms)
+    else:
+        charge_label = "FREIGHT CHARGE"
     description_lines = [f"<b>{charge_label}</b>"]
     if quote.item_description and not is_air_cargo:
         description_lines.append(
@@ -3911,7 +3983,7 @@ def quote_pdf(request, quote_id):
         items = [["NO.", "DESCRIPTION", "QTY", "UNIT", "RATE", "AMOUNT"]]
         if quote.flow_type == "lcl" and quote.lcl_lines:
             charge_rows = [
-                [Paragraph(f'<b>{escape(row["label"])}</b><br/>{escape(row["description"])}', normal),
+                [Paragraph(f'<b>{escape(_lcl_document_label(row["label"], row["source_unit"], updated_terms))}</b><br/>{escape(row["description"])}', normal),
                  _fmt_number(row["quantity"], decimals=2), row["unit"],
                  _fmt_number(row["rate"], decimals=2), _fmt_number(row["freight"], decimals=2)]
                 for row in quote.lcl_charge_rows
@@ -3922,7 +3994,7 @@ def quote_pdf(request, quote_id):
         else:
             charge_rows = [[freight_item, qty_label, unit_label, rate_label, freight_amount_label]]
         if fee and fee > 0:
-            fee_label = "HANDLING FEES" if is_air_cargo else "DOCUMENTS FEE"
+            fee_label = "HANDLING FEES" if is_air_cargo else DOCUMENTATION_FEE_LABEL if updated_terms else "DOCUMENTS FEE"
             charge_rows.append([fee_label, "", "", "", _fmt_number(fee, decimals=2)])
         for index, (detail, qty, unit, rate, amount) in enumerate(charge_rows, start=1):
             items.append([str(index), detail, qty, unit, rate, amount])
@@ -3972,17 +4044,20 @@ def quote_pdf(request, quote_id):
     items_table.setStyle(TableStyle(quote_item_styles))
 
     if is_fcl_quote:
+        total_rows = []
+        if updated_terms and fee > 0:
+            fee_style = normal.clone("QuoteFee")
+            fee_style.alignment = TA_RIGHT
+            total_rows.append([
+                "", "", "", "", Paragraph(escape(DOCUMENTATION_FEE_LABEL), fee_style),
+                _fmt_number(fee, decimals=2),
+            ])
+        total_rows.append([
+            "", "", "", "", f"Grand Total ({quote.currency or 'USD'})",
+            _fmt_number(quote.amount_quoted, decimals=2),
+        ])
         totals_table = Table(
-            [
-                [
-                    "",
-                    "",
-                    "",
-                    "",
-                    f"Grand Total ({quote.currency or 'USD'})",
-                    _fmt_number(quote.amount_quoted, decimals=2),
-                ]
-            ],
+            total_rows,
             colWidths=quote_item_col_widths,
             hAlign="LEFT",
             cornerRadii=(3, 3, 3, 3),
@@ -3990,18 +4065,18 @@ def quote_pdf(request, quote_id):
         totals_table.setStyle(
             TableStyle(
                 [
-                    ("FONTNAME", (4, 0), (5, 0), "Helvetica-Bold"),
-                    ("FONTSIZE", (4, 0), (5, 0), 8),
-                    ("ALIGN", (4, 0), (5, 0), "RIGHT"),
+                    ("FONTNAME", (4, -1), (5, -1), "Helvetica-Bold"),
+                    ("FONTSIZE", (4, 0), (5, -1), 8),
+                    ("ALIGN", (4, 0), (5, -1), "RIGHT"),
                     ("LINEABOVE", (4, 0), (5, 0), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBELOW", (4, 0), (5, 0), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBEFORE", (4, 0), (4, 0), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LINEBEFORE", (5, 0), (5, 0), 0.7, colors.HexColor("#D9E1E8")),
-                    ("LINEAFTER", (5, 0), (5, 0), 0.7, colors.HexColor("#C9D3DD")),
-                    ("LEFTPADDING", (4, 0), (5, 0), 4),
-                    ("RIGHTPADDING", (4, 0), (5, 0), 6),
-                    ("TOPPADDING", (4, 0), (5, 0), 5),
-                    ("BOTTOMPADDING", (4, 0), (5, 0), 5),
+                    ("LINEBELOW", (4, -1), (5, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LINEBEFORE", (4, 0), (4, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LINEBEFORE", (5, 0), (5, -1), 0.7, colors.HexColor("#D9E1E8")),
+                    ("LINEAFTER", (5, 0), (5, -1), 0.7, colors.HexColor("#C9D3DD")),
+                    ("LEFTPADDING", (4, 0), (5, -1), 4),
+                    ("RIGHTPADDING", (4, 0), (5, -1), 6),
+                    ("TOPPADDING", (4, 0), (5, -1), 5),
+                    ("BOTTOMPADDING", (4, 0), (5, -1), 5),
                 ]
             )
         )
@@ -4035,13 +4110,28 @@ def quote_pdf(request, quote_id):
             )
         )
 
-    notes = [
-        Paragraph("<b>Notes / Terms</b>", heading),
-        Paragraph("1. Quotation valid for 7 days from date of issue.", small),
-        Paragraph("2. Prices may change due to carrier / customs adjustments.", small),
-        Paragraph("Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).", small) if quote.flow_type == "lcl" and (quote.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in quote.lcl_charge_rows)) else Spacer(1, 0),
-        Paragraph("3. Thank you for choosing ROSHE LOGISTICS.", small),
-    ]
+    heavy_cargo_note = (
+        Paragraph("Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).", small)
+        if quote.flow_type == "lcl" and (quote.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in quote.lcl_charge_rows))
+        else Spacer(1, 0)
+    )
+    if updated_ocean_terms:
+        notes = [
+            Paragraph("<b>Notes &amp; Terms</b>", heading),
+            *[Paragraph(f"{index}. {escape(note)}", small) for index, note in enumerate(OCEAN_NOTES, 1)],
+            Paragraph("Quotation valid for 7 days from date of issue.", small),
+            Paragraph("Prices may change due to carrier / customs adjustments.", small),
+            heavy_cargo_note,
+            Paragraph("Thank you for choosing ROSHE LOGISTICS.", small),
+        ]
+    else:
+        notes = [
+            Paragraph("<b>Notes / Terms</b>", heading),
+            Paragraph("1. Quotation valid for 7 days from date of issue.", small),
+            Paragraph("2. Prices may change due to carrier / customs adjustments.", small),
+            heavy_cargo_note,
+            Paragraph("3. Thank you for choosing ROSHE LOGISTICS.", small),
+        ]
 
     story = [
         info_table,

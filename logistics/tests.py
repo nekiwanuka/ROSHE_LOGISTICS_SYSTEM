@@ -7,6 +7,7 @@ from django.urls import reverse
 from django.utils import timezone
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph as ReportLabParagraph
+from reportlab.platypus import Table as ReportLabTable
 
 from .forms import (
     ClientForm,
@@ -77,6 +78,76 @@ class MixedFCLDocumentTests(TestCase):
             address="Kampala",
             created_by=self.user,
         )
+
+    def test_new_freight_documents_use_revised_wording_and_preserve_prior_versions(self):
+        loading = Loading.objects.create(
+            client=self.customer,
+            cargo_type="freight_cargo",
+            flow_type="lcl",
+            loading_date=timezone.now(),
+            container_number="TEST-NANSHA",
+            origin="Nasha port",
+            destination="Kampala",
+            port_of_loading="Nasha port",
+            port_of_discharge="Mombasa",
+            final_destination="Kampala",
+            weight=Decimal("2.00"),
+            created_by=self.user,
+        )
+        lines = [
+            {"description": "Cartons", "quantity": "2", "unit": "cbm", "rate": "100"},
+            {"description": "Equipment", "quantity": "1000", "unit": "kg", "rate": "150"},
+        ]
+        payment = Payment.objects.create(
+            loading=loading, lcl_lines=lines, document_handling_fee=Decimal("30"),
+            amount_charged=0, balance=0, created_by=self.user,
+        )
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="lcl",
+            port_of_loading="Nasha port", port_of_discharge="Mombasa",
+            final_destination="Kampala", lcl_lines=lines,
+            document_handling_fee=Decimal("30"), created_by=self.user,
+        )
+        receipt = PaymentTransaction.objects.create(
+            payment=payment, amount=Decimal("100"), payment_method="cash",
+            received_by="Accounts", verification_status="approved", created_by=self.user,
+        )
+        self.assertEqual(payment.amount_charged, Decimal("380"))
+        self.assertEqual(quote.amount_quoted, Decimal("380"))
+
+        for document, route in ((payment, "payment_invoice"), (quote, "quote_pdf"), (receipt, "payment_receipt")):
+            with self.subTest(route=route):
+                self.assertEqual(document.document_version, "freight_v3")
+                url = reverse(route, args=[document.pk])
+                with patch("logistics.views.Paragraph", wraps=ReportLabParagraph) as paragraphs, patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+                    response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                paragraph_text = " ".join(str(call.args[0]) for call in paragraphs.call_args_list)
+                table_text = " ".join(str(call.args[0]) for call in tables.call_args_list)
+                self.assertIn("LCL Ocean Freight – Volume Based", paragraph_text)
+                self.assertIn("Heavy Freight Cargo (HFC)", paragraph_text)
+                self.assertIn("Documentation", paragraph_text + table_text)
+                if route != "payment_receipt":
+                    self.assertIn("Port of Loading (POL)", table_text)
+                    self.assertIn("Final Destination", table_text)
+                    self.assertIn("Nansha Port, China", table_text)
+                    self.assertIn("Kampala", table_text)
+                    self.assertIn("100% payment before container departure from Mombasa.", paragraph_text)
+                    self.assertIn("Freight charges are due upon arrival at Mombasa Port.", paragraph_text)
+                    self.assertIn("Pay only to designated company bank accounts", paragraph_text)
+                    self.assertIn("UGX payments are subject to Roshe Logistics’ communicated exchange rate.", paragraph_text)
+                    self.assertIn("A one-time 5% surcharge applies to overdue balances, as agreed.", paragraph_text)
+                    self.assertIn("No cargo release before full payment.", paragraph_text)
+
+                document.document_version = "freight_v2"
+                document.save(update_fields=["document_version"])
+                with patch("logistics.views.Paragraph", wraps=ReportLabParagraph) as paragraphs:
+                    response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                paragraph_text = " ".join(str(call.args[0]) for call in paragraphs.call_args_list)
+                self.assertIn("Light Freight Cargo (LFC)", paragraph_text)
+                self.assertNotIn("LCL Ocean Freight – Volume Based", paragraph_text)
+                self.assertNotIn("100% payment before container departure from Mombasa.", paragraph_text)
 
     def test_client_company_is_optional_and_shown_on_documents(self):
         form = ClientForm(

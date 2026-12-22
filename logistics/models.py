@@ -485,6 +485,7 @@ class Payment(models.Model):
         ("legacy", "Legacy"),
         ("current", "Current"),
         ("freight_v2", "LFC/HFC item billing"),
+        ("freight_v3", "Updated freight document terms"),
     )
 
     PAYMENT_METHOD_CHOICES = (
@@ -525,7 +526,7 @@ class Payment(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="freight_v2",
+        default="freight_v3",
         editable=False,
     )
     created_by = models.ForeignKey(
@@ -770,7 +771,7 @@ class Quote(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=DOCUMENT_VERSION_CHOICES,
-        default="freight_v2",
+        default="freight_v3",
         editable=False,
     )
     notes = models.TextField(blank=True)
@@ -929,7 +930,7 @@ class PaymentTransaction(models.Model):
     document_version = models.CharField(
         max_length=20,
         choices=Payment.DOCUMENT_VERSION_CHOICES,
-        default="freight_v2",
+        default="freight_v3",
         editable=False,
     )
     verification_status = models.CharField(
