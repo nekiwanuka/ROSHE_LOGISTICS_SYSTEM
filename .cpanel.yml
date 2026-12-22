@@ -1,0 +1,28 @@
+---
+deployment:
+  tasks:
+    - export REPOPATH=/home/roshegroup26/repositories/ROSHE_LOGISTICS_SYSTEM
+    - export DEPLOYPATH=/home/roshegroup26/ROSHE_LOGISTICS_SYSTEM
+    - /bin/mkdir -p "$DEPLOYPATH"
+    - >-
+      /bin/bash -o pipefail -c 'tar -C "$REPOPATH"
+      --exclude=".git" --exclude="*/.git" --exclude="*/.git/*"
+      --exclude=".env*" --exclude="*/.env*"
+      --exclude="media" --exclude="*/media" --exclude="*/media/*"
+      --exclude="uploads" --exclude="*/uploads" --exclude="*/uploads/*"
+      --exclude="*.log" --exclude="logs" --exclude="*/logs" --exclude="*/logs/*"
+      --exclude="*.sqlite*" --exclude="*.db" --exclude="*.sql"
+      --exclude="*.pem" --exclude="*.key" --exclude="*.p12" --exclude="*.pfx"
+      --exclude="secrets" --exclude="*/secrets" --exclude="*/secrets/*"
+      --exclude=".venv" --exclude="venv" --exclude="env" --exclude="virtualenv"
+      --exclude="*/.venv" --exclude="*/venv" --exclude="*/env" --exclude="*/virtualenv"
+      --exclude="*/.venv/*" --exclude="*/venv/*" --exclude="*/env/*" --exclude="*/virtualenv/*"
+      --exclude="__pycache__" --exclude="*/__pycache__" --exclude="*/__pycache__/*"
+      --exclude="*.pyc" --exclude="*.pyo"
+      -cf - logistics roshe_logistics |
+      tar -xf - -C "$DEPLOYPATH"'
+    - /bin/cp "$REPOPATH/manage.py" "$REPOPATH/requirements.txt" "$DEPLOYPATH/"
+    - >-
+      /bin/bash -c 'if [ ! -e "$DEPLOYPATH/passenger_wsgi.py" ] &&
+      [ ! -L "$DEPLOYPATH/passenger_wsgi.py" ]; then
+      /bin/cp "$REPOPATH/passenger_wsgi.py" "$DEPLOYPATH/passenger_wsgi.py"; fi'
