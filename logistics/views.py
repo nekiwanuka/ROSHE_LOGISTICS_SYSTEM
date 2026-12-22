@@ -243,10 +243,42 @@ OCEAN_NOTES = (
     "A one-time 5% surcharge applies to overdue balances, as agreed.",
     "No cargo release before full payment.",
 )
+CURRENT_OCEAN_NOTES = (
+    OCEAN_NOTES[0],
+    "Pay only into the designated company bank accounts and quote the invoice number.",
+    "UGX payments are subject to the exchange rate communicated by Roshe Logistics.",
+    OCEAN_NOTES[3],
+    OCEAN_NOTES[4],
+)
 DOCUMENTATION_FEE_LABEL = "Documentation & Handling Fees"
 LCL_VOLUME_LABEL = "LCL Ocean Freight – Volume Based"
 FCL_ITEM_WIDTHS = (0.10, 0.20, 0.18, 0.30, 0.22)
 FINANCIAL_TOTAL_BACKGROUND = colors.HexColor("#E5EFF9")
+
+
+def _numbered_document_notes(notes, base_style, width):
+    note_style = base_style.clone("NumberedDocumentNotes")
+    note_style.fontSize = 10
+    note_style.leading = 13
+    note_style.leftIndent = 0
+    note_style.firstLineIndent = 0
+    note_style.spaceAfter = 0
+    number_style = note_style.clone("NumberedDocumentNoteNumber")
+    number_style.fontName = "Helvetica-Bold"
+    number_style.textColor = colors.HexColor("#003366")
+    rows = [
+        [Paragraph(f"{index}.", number_style), Paragraph(escape(note), note_style)]
+        for index, note in enumerate(notes, 1)
+    ]
+    table = Table(rows, colWidths=[18, width - 18], hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 1),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+    ]))
+    return table
 
 
 def _compact_fcl_totals_table(doc_width, amount_width, charges, totals):
@@ -2862,24 +2894,30 @@ def payment_invoice(request, pk):
         "<b>Account Number:</b> 1042202234713",
         small,
     )
-    if updated_ocean_terms:
-        invoice_note_lines = [f"{index}. {escape(note)}" for index, note in enumerate(OCEAN_NOTES, 1)]
-    else:
-        invoice_note_lines = [
-            "&bull; Payment is due by the stated due date.",
-            "&bull; Quote the invoice number when making payment.",
-            "&bull; Cargo released upon full payment." if updated_terms else "&bull; Services will be delivered according to the agreed project terms.",
-            "&bull; Additional work outside the agreed scope will be quoted separately.",
-            "&bull; Retain this invoice as proof of transaction.",
-        ]
-    if flow == "lcl" and (loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)):
-        invoice_note_lines.append("&bull; Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).")
-    elif not updated_ocean_terms:
-        invoice_note_lines.append("")
-    invoice_terms = Paragraph(
-        "<br/>".join(invoice_note_lines),
-        small,
+    current_ocean_notes = payment.document_version == "freight_v5" and updated_ocean_terms
+    heavy_cargo_note = flow == "lcl" and (
+        loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)
     )
+    if current_ocean_notes:
+        invoice_terms = _numbered_document_notes(CURRENT_OCEAN_NOTES, small, doc.width * 0.55 - 12)
+        if heavy_cargo_note:
+            invoice_terms = [invoice_terms, Paragraph("Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).", small)]
+    else:
+        if updated_ocean_terms:
+            invoice_note_lines = [f"{index}. {escape(note)}" for index, note in enumerate(OCEAN_NOTES, 1)]
+        else:
+            invoice_note_lines = [
+                "&bull; Payment is due by the stated due date.",
+                "&bull; Quote the invoice number when making payment.",
+                "&bull; Cargo released upon full payment." if updated_terms else "&bull; Services will be delivered according to the agreed project terms.",
+                "&bull; Additional work outside the agreed scope will be quoted separately.",
+                "&bull; Retain this invoice as proof of transaction.",
+            ]
+        if heavy_cargo_note:
+            invoice_note_lines.append("&bull; Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).")
+        elif not updated_ocean_terms:
+            invoice_note_lines.append("")
+        invoice_terms = Paragraph("<br/>".join(invoice_note_lines), small)
     payment_and_terms_table = Table(
         [
             [
@@ -2888,7 +2926,7 @@ def payment_invoice(request, pk):
             ],
             [payment_information, invoice_terms],
         ],
-        colWidths=[doc.width * 0.5, doc.width * 0.5],
+        colWidths=[doc.width * 0.45, doc.width * 0.55] if current_ocean_notes else [doc.width * 0.5, doc.width * 0.5],
         hAlign="LEFT",
         cornerRadii=(6, 6, 6, 6),
     )
@@ -4194,7 +4232,8 @@ def quote_pdf(request, quote_id):
     if updated_ocean_terms:
         notes = [
             Paragraph("<b>Notes &amp; Terms</b>", heading),
-            *[Paragraph(f"{index}. {escape(note)}", small) for index, note in enumerate(OCEAN_NOTES, 1)],
+            *([_numbered_document_notes(CURRENT_OCEAN_NOTES, small, doc.width)] if quote.document_version == "freight_v5" else
+              [Paragraph(f"{index}. {escape(note)}", small) for index, note in enumerate(OCEAN_NOTES, 1)]),
             Paragraph("Quotation valid for 7 days from date of issue.", small),
             Paragraph("Prices may change due to carrier / customs adjustments.", small),
             heavy_cargo_note,

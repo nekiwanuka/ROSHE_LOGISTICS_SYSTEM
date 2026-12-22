@@ -135,8 +135,8 @@ class MixedFCLDocumentTests(TestCase):
                     self.assertIn("Kampala", table_text)
                     self.assertIn("100% payment before container departure from Mombasa.", paragraph_text)
                     self.assertIn("Freight charges are due upon arrival at Mombasa Port.", paragraph_text)
-                    self.assertIn("Pay only to designated company bank accounts", paragraph_text)
-                    self.assertIn("UGX payments are subject to Roshe Logistics’ communicated exchange rate.", paragraph_text)
+                    self.assertIn("Pay only into the designated company bank accounts", paragraph_text)
+                    self.assertIn("UGX payments are subject to the exchange rate communicated by Roshe Logistics.", paragraph_text)
                     self.assertIn("A one-time 5% surcharge applies to overdue balances, as agreed.", paragraph_text)
                     self.assertIn("No cargo release before full payment.", paragraph_text)
 
@@ -149,6 +149,61 @@ class MixedFCLDocumentTests(TestCase):
                 self.assertIn("Light Freight Cargo (LFC)", paragraph_text)
                 self.assertNotIn("LCL Ocean Freight – Volume Based", paragraph_text)
                 self.assertNotIn("100% payment before container departure from Mombasa.", paragraph_text)
+
+    def test_current_ocean_notes_have_separate_number_columns_and_historical_notes_are_unchanged(self):
+        loading = Loading.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            loading_date=timezone.now(), origin="Nansha", destination="Kampala",
+            created_by=self.user,
+        )
+        loading.container_lines.create(
+            quantity=1, container_size="20ft", rate_per_container=Decimal("1000"),
+            container_numbers="NOTES-001",
+        )
+        payment = Payment.objects.create(
+            loading=loading, amount_charged=0, balance=0, created_by=self.user,
+        )
+        quote = Quote.objects.create(
+            client=self.customer, cargo_type="freight_cargo", flow_type="fcl",
+            origin="Nansha", destination="Kampala", created_by=self.user,
+        )
+        quote.container_lines.create(
+            quantity=1, container_size="20ft", rate_per_container=Decimal("1000"),
+        )
+        for version in ("freight_v5", "freight_v3"):
+            for document, route in ((payment, "payment_invoice"), (quote, "quote_pdf")):
+                with self.subTest(version=version, route=route):
+                    document.document_version = version
+                    document.save(update_fields=["document_version"])
+                    with patch("logistics.views.Paragraph", wraps=ReportLabParagraph) as paragraphs, patch("logistics.views.Table", wraps=ReportLabTable) as tables:
+                        response = self.client.get(reverse(route, args=[document.pk]))
+                    self.assertEqual(response.status_code, 200)
+                    notes = [
+                        call for call in paragraphs.call_args_list
+                        if "Pay only" in str(call.args[0])
+                    ]
+                    self.assertEqual(len(notes), 1)
+                    note = notes[0]
+                    if version == "freight_v5":
+                        self.assertIn("Pay only into the designated company bank accounts", note.args[0])
+                        self.assertEqual(note.args[1].fontSize, 10)
+                        self.assertEqual(note.args[1].leading, 13)
+                        note_tables = [
+                            call for call in tables.call_args_list
+                            if len(call.args[0]) == 5
+                            and all(isinstance(row, list) and len(row) == 2 for row in call.args[0])
+                            and isinstance(call.args[0][0][0], ReportLabParagraph)
+                            and call.args[0][0][0].getPlainText() == "1."
+                        ]
+                        self.assertEqual(len(note_tables), 1)
+                        note_table = note_tables[0]
+                        self.assertEqual([row[0].getPlainText() for row in note_table.args[0]], ["1.", "2.", "3.", "4.", "5."])
+                        self.assertEqual(note_table.kwargs["colWidths"][0], 18)
+                        self.assertTrue(all(row[1].style.fontSize == 10 for row in note_table.args[0]))
+                    else:
+                        self.assertIn("Pay only to designated company bank accounts", note.args[0])
+                        self.assertEqual(note.args[1].leftIndent, 0)
+                        self.assertEqual(note.args[1].firstLineIndent, 0)
 
     def test_client_company_is_optional_and_shown_on_documents(self):
         form = ClientForm(
