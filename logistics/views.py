@@ -243,13 +243,6 @@ OCEAN_NOTES = (
     "A one-time 5% surcharge applies to overdue balances, as agreed.",
     "No cargo release before full payment.",
 )
-CURRENT_OCEAN_NOTES = (
-    OCEAN_NOTES[0],
-    "Pay only into the designated company bank accounts and quote the invoice number.",
-    "UGX payments are subject to the exchange rate communicated by Roshe Logistics.",
-    OCEAN_NOTES[3],
-    OCEAN_NOTES[4],
-)
 DOCUMENTATION_FEE_LABEL = "Documentation & Handling Fees"
 LCL_VOLUME_LABEL = "LCL Ocean Freight – Volume Based"
 FCL_ITEM_WIDTHS = (0.10, 0.20, 0.18, 0.30, 0.22)
@@ -258,8 +251,8 @@ FINANCIAL_TOTAL_BACKGROUND = colors.HexColor("#E5EFF9")
 
 def _numbered_document_notes(notes, base_style, width):
     note_style = base_style.clone("NumberedDocumentNotes")
-    note_style.fontSize = 10
-    note_style.leading = 13
+    note_style.fontSize = base_style.fontSize
+    note_style.leading = base_style.leading
     note_style.leftIndent = 0
     note_style.firstLineIndent = 0
     note_style.spaceAfter = 0
@@ -270,13 +263,13 @@ def _numbered_document_notes(notes, base_style, width):
         [Paragraph(f"{index}.", number_style), Paragraph(escape(note), note_style)]
         for index, note in enumerate(notes, 1)
     ]
-    table = Table(rows, colWidths=[18, width - 18], hAlign="LEFT")
+    table = Table(rows, colWidths=[14, width - 14], hAlign="LEFT")
     table.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 0),
         ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-        ("TOPPADDING", (0, 0), (-1, -1), 1),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
     ]))
     return table
 
@@ -2899,7 +2892,7 @@ def payment_invoice(request, pk):
         loading.lcl_unit != "cbm" or any(row["source_unit"] != "cbm" for row in payment.lcl_charge_rows)
     )
     if current_ocean_notes:
-        invoice_terms = _numbered_document_notes(CURRENT_OCEAN_NOTES, small, doc.width * 0.55 - 12)
+        invoice_terms = _numbered_document_notes(OCEAN_NOTES, small, doc.width * 0.5 - 12)
         if heavy_cargo_note:
             invoice_terms = [invoice_terms, Paragraph("Freight charges for heavy cargo are calculated based on metric tonnes (1,000 kg).", small)]
     else:
@@ -2926,7 +2919,7 @@ def payment_invoice(request, pk):
             ],
             [payment_information, invoice_terms],
         ],
-        colWidths=[doc.width * 0.45, doc.width * 0.55] if current_ocean_notes else [doc.width * 0.5, doc.width * 0.5],
+        colWidths=[doc.width * 0.5, doc.width * 0.5],
         hAlign="LEFT",
         cornerRadii=(6, 6, 6, 6),
     )
@@ -4232,7 +4225,7 @@ def quote_pdf(request, quote_id):
     if updated_ocean_terms:
         notes = [
             Paragraph("<b>Notes &amp; Terms</b>", heading),
-            *([_numbered_document_notes(CURRENT_OCEAN_NOTES, small, doc.width)] if quote.document_version == "freight_v5" else
+            *([_numbered_document_notes(OCEAN_NOTES, small, doc.width)] if quote.document_version == "freight_v5" else
               [Paragraph(f"{index}. {escape(note)}", small) for index, note in enumerate(OCEAN_NOTES, 1)]),
             Paragraph("Quotation valid for 7 days from date of issue.", small),
             Paragraph("Prices may change due to carrier / customs adjustments.", small),

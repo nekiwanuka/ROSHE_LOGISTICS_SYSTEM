@@ -135,8 +135,8 @@ class MixedFCLDocumentTests(TestCase):
                     self.assertIn("Kampala", table_text)
                     self.assertIn("100% payment before container departure from Mombasa.", paragraph_text)
                     self.assertIn("Freight charges are due upon arrival at Mombasa Port.", paragraph_text)
-                    self.assertIn("Pay only into the designated company bank accounts", paragraph_text)
-                    self.assertIn("UGX payments are subject to the exchange rate communicated by Roshe Logistics.", paragraph_text)
+                    self.assertIn("Pay only to designated company bank accounts", paragraph_text)
+                    self.assertIn("UGX payments are subject to Roshe Logistics’ communicated exchange rate.", paragraph_text)
                     self.assertIn("A one-time 5% surcharge applies to overdue balances, as agreed.", paragraph_text)
                     self.assertIn("No cargo release before full payment.", paragraph_text)
 
@@ -185,9 +185,9 @@ class MixedFCLDocumentTests(TestCase):
                     self.assertEqual(len(notes), 1)
                     note = notes[0]
                     if version == "freight_v5":
-                        self.assertIn("Pay only into the designated company bank accounts", note.args[0])
-                        self.assertEqual(note.args[1].fontSize, 10)
-                        self.assertEqual(note.args[1].leading, 13)
+                        self.assertIn("Pay only to designated company bank accounts", note.args[0])
+                        self.assertEqual(note.args[1].fontSize, 8)
+                        self.assertEqual(note.args[1].leading, 10)
                         note_tables = [
                             call for call in tables.call_args_list
                             if len(call.args[0]) == 5
@@ -198,8 +198,17 @@ class MixedFCLDocumentTests(TestCase):
                         self.assertEqual(len(note_tables), 1)
                         note_table = note_tables[0]
                         self.assertEqual([row[0].getPlainText() for row in note_table.args[0]], ["1.", "2.", "3.", "4.", "5."])
-                        self.assertEqual(note_table.kwargs["colWidths"][0], 18)
-                        self.assertTrue(all(row[1].style.fontSize == 10 for row in note_table.args[0]))
+                        self.assertEqual(note_table.kwargs["colWidths"][0], 14)
+                        self.assertTrue(all(row[1].style.fontSize == 8 for row in note_table.args[0]))
+                        if route == "payment_invoice":
+                            panel = next(
+                                call for call in tables.call_args_list
+                                if len(call.args[0]) == 2
+                                and isinstance(call.args[0][0], list)
+                                and isinstance(call.args[0][0][0], ReportLabParagraph)
+                                and call.args[0][0][0].getPlainText() == "Payment Information"
+                            )
+                            self.assertEqual(panel.kwargs["colWidths"][0], panel.kwargs["colWidths"][1])
                     else:
                         self.assertIn("Pay only to designated company bank accounts", note.args[0])
                         self.assertEqual(note.args[1].leftIndent, 0)
